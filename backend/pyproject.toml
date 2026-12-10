@@ -25,6 +25,7 @@ dependencies = [
     "jinja2>=3.1.4",
     "alembic>=1.19.1",
     "certifi>=2026.10.19",
+    "httpx>=0.28.1",
 ]
 
 [project.optional-dependencies]
@@ -34,7 +35,6 @@ scripts = [
 
 [dependency-groups]
 dev = [
-    "httpx>=0.28.1",
     "pytest>=9.1.1",
 ]
 

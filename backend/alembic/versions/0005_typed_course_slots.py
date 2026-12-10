@@ -26,11 +26,11 @@ def _backfill_course_slots(is_pg: bool) -> None:
                 WHEN regexp_replace(
                     translate(lower(trim(cs.slot_title)), 'İıŞşĞğÜüÖöÇç', 'iissgguuoocc'),
                     '\\s+', ' ', 'g'
-                ) ~ '^(?:p\\.?\\s*s\\.?|problem\\s+session|uygulama)(?:\\s*\\d+)?$' THEN 'ps'
+                ) ~ '^(p\\.?\\s*s\\.?|problem\\s+session|uygulama)(\\s*\\d+)?$' THEN 'ps'
                 WHEN regexp_replace(
                     translate(lower(trim(cs.slot_title)), 'İıŞşĞğÜüÖöÇç', 'iissgguuoocc'),
                     '\\s+', ' ', 'g'
-                ) ~ '^(?:lab(?:oratory|oratuvar)?\\.?)(?:\\s*\\d+)?$' THEN 'lab'
+                ) ~ '^(lab(oratory|oratuvar)?\\.?)(\\s*\\d+)?$' THEN 'lab'
                 ELSE 'class'
             END
             FROM courses AS c
