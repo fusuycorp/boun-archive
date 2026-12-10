@@ -34,7 +34,7 @@ jobs:
       - name: Verify Backend Import & Tests
         working-directory: backend
         run: |
-          uv sync --frozen
+          uv sync --frozen --extra scripts
           uv run python -c "from app.main import app"
           CI=true uv run pytest -q
 
