@@ -5,19 +5,19 @@ services:
     command:
       - "postgres"
       - "-c"
-      - "max_connections=250"
+      - "max_connections=100"
       - "-c"
-      - "shared_buffers=1GB" # Adjusted for more reasonable default
+      - "shared_buffers=256MB"
       - "-c"
-      - "effective_cache_size=3GB"
+      - "effective_cache_size=1GB"
       - "-c"
-      - "work_mem=64MB"
+      - "work_mem=8MB"
       - "-c"
-      - "maintenance_work_mem=256MB"
+      - "maintenance_work_mem=128MB"
       - "-c"
-      - "min_wal_size=1GB"
+      - "min_wal_size=256MB"
       - "-c"
-      - "max_wal_size=4GB"
+      - "max_wal_size=1GB"
     environment:
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
@@ -86,10 +86,11 @@ services:
       dockerfile: ./backend/Dockerfile
     command: ["python", "scripts/init_all.py"]
     environment:
-      DATABASE_URL: ${DATABASE_URL}
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL must be set}
       MEILI_URL: ${MEILI_URL}
-      MEILI_MASTER_KEY: ${MEILI_MASTER_KEY}
+      MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:?MEILI_MASTER_KEY must be set}
       REDIS_URL: ${REDIS_URL}
+      ENVIRONMENT: ${ENVIRONMENT:-development}
     depends_on:
       db:
         condition: service_healthy
@@ -108,10 +109,11 @@ services:
     command: ["python", "scripts/sync_from_scraper.py", "--mode", "incremental", "--daemon", "--daemon-interval", "60"]
     restart: always
     environment:
-      DATABASE_URL: ${DATABASE_URL}
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL must be set}
       MEILI_URL: ${MEILI_URL}
-      MEILI_MASTER_KEY: ${MEILI_MASTER_KEY}
+      MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:?MEILI_MASTER_KEY must be set}
       REDIS_URL: ${REDIS_URL}
+      ENVIRONMENT: ${ENVIRONMENT:-development}
       SCRAPER_API_URL: ${SCRAPER_API_URL:-https://scraper.bountools.com/api/v1}
       SCRAPER_FEED_TOKEN: ${SCRAPER_FEED_TOKEN:-}
     depends_on:
@@ -133,12 +135,13 @@ services:
       dockerfile: ./backend/Dockerfile
     restart: always
     environment:
-      DATABASE_URL: ${DATABASE_URL}
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL must be set}
       MEILI_URL: ${MEILI_URL}
-      MEILI_MASTER_KEY: ${MEILI_MASTER_KEY}
+      MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:?MEILI_MASTER_KEY must be set}
       REDIS_URL: ${REDIS_URL}
       PORT: ${BACKEND_PORT:-8000}
       ENVIRONMENT: ${ENVIRONMENT:-development}
+      CORS_ORIGINS: ${CORS_ORIGINS:-*}
       WEBHOOK_SECRET: ${WEBHOOK_SECRET:-}
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-https://bountools.com}
       DB_POOL_SIZE: ${DB_POOL_SIZE:-20}

@@ -34,6 +34,8 @@ COPY --chown=bun:bun --from=builder /app/build ./build
 # Set runtime options
 ENV PORT=3000
 ENV NODE_ENV=production
+ENV PROTOCOL_HEADER=x-forwarded-proto
+ENV HOST_HEADER=host
 
 EXPOSE 3000
 

@@ -1,4 +1,5 @@
 import type { CourseHistoryItem, Department, InstructorHistoryItem } from "./types";
+import { normalizeRoomName, normalizeSessionKind, SESSION_KIND_META } from "./slots";
 
 export const DEFAULT_BASE_URL = "https://bountools.com";
 
@@ -100,20 +101,25 @@ export function generateCourseJsonLd(
         }
       } : {}),
       ...(item.slots && item.slots.length > 0 ? {
-        "courseSchedule": item.slots.map((s) => ({
-          "@type": "Schedule",
-          ...(s.day && DAY_SCHEMA_MAP[s.day] ? { "byDay": DAY_SCHEMA_MAP[s.day] } : {}),
-          ...(s.hour ? {
-            "startTime": `${(8 + s.hour).toString().padStart(2, "0")}:00`,
-            "endTime": `${(9 + s.hour).toString().padStart(2, "0")}:00`
-          } : {}),
-          ...(s.room && s.room !== "N/A" ? {
-            "location": {
-              "@type": "Room",
-              "name": s.room
-            }
-          } : {})
-        }))
+        "courseSchedule": item.slots.map((s) => {
+          const kind = normalizeSessionKind(s.session_type, s.title, item.title || primaryTitle);
+          const cleanRoom = normalizeRoomName(s.room);
+          return {
+            "@type": "Schedule",
+            "name": SESSION_KIND_META[kind].label,
+            ...(s.day && DAY_SCHEMA_MAP[s.day] ? { "byDay": DAY_SCHEMA_MAP[s.day] } : {}),
+            ...(s.hour ? {
+              "startTime": `${(8 + s.hour).toString().padStart(2, "0")}:00`,
+              "endTime": `${(9 + s.hour).toString().padStart(2, "0")}:00`
+            } : {}),
+            ...(cleanRoom ? {
+              "location": {
+                "@type": "Room",
+                "name": cleanRoom
+              }
+            } : {})
+          };
+        })
       } : {})
     };
   });

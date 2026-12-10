@@ -1,3 +1,6 @@
+import type { SessionKind } from "./slots";
+export type { SessionKind };
+
 export interface Term {
   id: string;
   academic_year: string;
@@ -27,6 +30,8 @@ export interface CourseSlot {
   day_code?: string | null;
   slot_hour?: number | null;
   slot_title?: string | null;
+  session_type?: SessionKind | null;
+  slot_order?: number | null;
   room_id?: number | null;
   room_name?: string | null;
   room?: Room;
@@ -52,6 +57,9 @@ export interface SearchCourseSlot {
   day_code: string;
   slot_hour: number;
   slot_title?: string | null;
+  session_type?: SessionKind | null;
+  slot_order?: number | null;
+  room?: string | null;
   room_name?: string | null;
 }
 
@@ -79,7 +87,10 @@ export interface GhostScheduleItem {
   building?: string | null;
   campus?: string | null;
   course_code: string;
+  section?: string | null;
   dept_kisaadi: string;
+  session_type?: SessionKind | null;
+  slot_title?: string | null;
 }
 
 export type FacetDistribution = Record<string, Record<string, number>>;
@@ -156,16 +167,16 @@ export interface QuotaSnapshot {
   id: number;
   term_id: string;
   course_code: string;
-  section?: string;
-  department?: string;
-  status?: string;
-  quota?: string;
-  current?: string;
-  quota_numeric?: number;
-  current_numeric?: number;
+  section?: string | null;
+  department?: string | null;
+  status?: string | null;
+  quota?: string | null;
+  current?: string | null;
+  quota_numeric?: number | null;
+  current_numeric?: number | null;
   is_consent: boolean;
   is_unlimited: boolean;
-  available?: number;
+  available?: number | null;
   captured_at: string;
 }
 
@@ -187,6 +198,8 @@ export interface CourseHistorySlot {
   hour: number;
   room: string;
   title?: string;
+  session_type?: SessionKind | null;
+  slot_order?: number | null;
 }
 
 export interface CourseHistoryItem {
@@ -215,13 +228,16 @@ export interface UpstreamRunInfo {
   term?: string | null;
   status?: string | null;
   total_courses?: number | null;
+  completed_departments?: number | null;
+  total_departments?: number | null;
   changes_detected?: number | null;
   completed_at?: string | null;
   started_at?: string | null;
+  error_message?: string | null;
 }
 
 export interface SystemStatus {
-  status: string;
+  status: "healthy" | "stale" | "degraded" | (string & {});
   last_scraped_at?: string | null;
   last_sync_at?: string | null;
   latest_scrape_time?: string | null;
@@ -245,6 +261,7 @@ export interface ScheduleOptimizationRequest {
 }
 
 export interface TimetableSection {
+  id?: number | null;
   course_code: string;
   section: string;
   title?: string | null;
@@ -292,6 +309,214 @@ export interface CourseSyllabusDetail {
   syllabus_url?: string | null;
   desc_url?: string | null;
   syllabus_text: string;
+}
+
+export type StatusFetchState = "loading" | "ready" | "error";
+export type FreshnessStatusClass = "emerald" | "amber" | "rose" | "slate";
+
+export interface ScrapeFreshnessView {
+  text: string;
+  statusClass: FreshnessStatusClass;
+  tooltip: string;
+}
+
+export interface QuotaPresentation {
+  badgeText: string;
+  badgeTone: "emerald" | "sky" | "amber" | "rose";
+  availableText: string;
+  availableTone: "emerald" | "sky" | "amber" | "muted";
+}
+
+export function parseUtcTimestamp(ts?: string | null): Date | null {
+  if (!ts) return null;
+  const trimmed = ts.trim();
+  if (!trimmed) return null;
+  const normalized = trimmed.replace(/^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})/, "$1T$2");
+  const hasTz = /(?:Z|[+-]\d{2}(?::?\d{2})?)$/i.test(normalized);
+  const iso = normalized.includes("T") && !hasTz ? `${normalized}Z` : normalized;
+  const date = new Date(iso);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+export function computeScrapeFreshness(
+  systemStatus: SystemStatus | null,
+  fetchState: StatusFetchState,
+  now: Date = new Date()
+): ScrapeFreshnessView {
+  if (!systemStatus) {
+    if (fetchState === "error") {
+      return {
+        text: "Scraped: Offline",
+        statusClass: "rose",
+        tooltip: "Unable to reach archive status endpoint"
+      };
+    }
+    return {
+      text: "Scraped: Checking...",
+      statusClass: "slate",
+      tooltip: "Checking upstream portal scrape status..."
+    };
+  }
+
+  const isDegraded = systemStatus.status === "degraded";
+  const runStatus = systemStatus.upstream_run?.status?.trim().toLowerCase();
+  const degradedTone: FreshnessStatusClass = runStatus === "failed" ? "rose" : "amber";
+  const runDetail = systemStatus.upstream_run?.error_message
+    ? ` (${runStatus || "degraded"}: ${systemStatus.upstream_run.error_message})`
+    : runStatus
+      ? ` (${runStatus})`
+      : "";
+
+  const ts =
+    systemStatus.last_scraped_at ||
+    systemStatus.upstream_scrape_time ||
+    systemStatus.latest_scrape_time;
+
+  if (!ts) {
+    if (isDegraded) {
+      return {
+        text: "Scraped: Degraded",
+        statusClass: degradedTone,
+        tooltip: `Upstream portal scrape degraded${runDetail}`
+      };
+    }
+    return {
+      text: "Scraped: Unknown",
+      statusClass: "slate",
+      tooltip: "No recorded portal scrape run available"
+    };
+  }
+
+  const date = parseUtcTimestamp(ts);
+  if (!date) {
+    return {
+      text: isDegraded ? `Scraped: ${ts} (Degraded)` : `Scraped: ${ts}`,
+      statusClass: isDegraded ? degradedTone : "slate",
+      tooltip: `Scrape timestamp: ${ts}${isDegraded ? `\nStatus: Degraded${runDetail}` : ""}`
+    };
+  }
+
+  const diffMs = now.getTime() - date.getTime();
+  const diffSecs = Math.floor(diffMs / 1000);
+  const diffMins = Math.floor(diffSecs / 60);
+  const diffHours = Math.floor(diffMins / 60);
+  const diffDays = Math.floor(diffHours / 24);
+
+  let relativeText = "Scraped just now";
+  if (diffSecs >= -60 && diffSecs < 60) {
+    relativeText = "Scraped just now";
+  } else if (diffMins >= 1 && diffMins < 60) {
+    relativeText = `Scraped ${diffMins}m ago`;
+  } else if (diffHours >= 1 && diffHours < 24) {
+    relativeText = `Scraped ${diffHours}h ago`;
+  } else if (diffDays >= 1 && diffDays < 7) {
+    relativeText = `Scraped ${diffDays}d ago`;
+  } else {
+    relativeText = `Scraped ${date.toLocaleDateString("en-US", { month: "short", day: "numeric" })}`;
+  }
+
+  let statusClass: FreshnessStatusClass = "emerald";
+  if (isDegraded) {
+    statusClass = runStatus === "failed" || diffHours >= 24 ? "rose" : "amber";
+  } else if (systemStatus.is_stale || diffHours >= 24) {
+    statusClass = "rose";
+  } else if (diffHours >= 6) {
+    statusClass = "amber";
+  }
+
+  const portalTime = date.toLocaleString("en-US", {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    timeZoneName: "short"
+  });
+  const syncTs = systemStatus.last_sync_at || systemStatus.last_sync_time;
+  const syncDate = parseUtcTimestamp(syncTs);
+  const syncTime = syncDate
+    ? syncDate.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", timeZoneName: "short" })
+    : syncTs || "Active";
+
+  const statusSuffix = isDegraded
+    ? ` (Degraded${runDetail})`
+    : systemStatus.is_stale
+      ? " (Stale >24h)"
+      : "";
+  const tooltip = `Last Scraper Run: ${portalTime} (${relativeText})\nArchive Sync: ${syncTime}${statusSuffix}`;
+
+  return {
+    text: isDegraded ? `${relativeText} (Degraded)` : relativeText,
+    statusClass,
+    tooltip
+  };
+}
+
+export function formatQuotaPresentation(
+  q: Pick<QuotaSnapshot, "status" | "available" | "is_consent" | "is_unlimited">
+): QuotaPresentation {
+  const cleanStatus = q.status?.trim() || "";
+  const lowerStatus = cleanStatus.toLowerCase();
+
+  if (q.is_unlimited) {
+    const badgeText =
+      cleanStatus && lowerStatus !== "full" && lowerStatus !== "closed" ? cleanStatus : "Unlimited";
+    return {
+      badgeText,
+      badgeTone: "sky",
+      availableText: "∞",
+      availableTone: "sky"
+    };
+  }
+
+  if (q.is_consent && q.available == null) {
+    const badgeText =
+      cleanStatus && lowerStatus !== "full" && lowerStatus !== "closed" ? cleanStatus : "Consent";
+    return {
+      badgeText,
+      badgeTone: "amber",
+      availableText: "—",
+      availableTone: "amber"
+    };
+  }
+
+  if (lowerStatus === "open" || (q.available ?? 0) > 0) {
+    return {
+      badgeText: cleanStatus || "Open",
+      badgeTone: "emerald",
+      availableText: q.available != null ? String(q.available) : "—",
+      availableTone: q.available != null && q.available > 0 ? "emerald" : "muted"
+    };
+  }
+
+  return {
+    badgeText: cleanStatus || "Full",
+    badgeTone: "rose",
+    availableText: q.available != null ? String(q.available) : "—",
+    availableTone: "muted"
+  };
+}
+
+export function normalizeCourseCodeChip(raw: string): string {
+  const cleaned = raw.trim().replace(/\s+/g, " ").toUpperCase();
+  if (!cleaned) return "";
+  const match = cleaned.match(/^([A-ZÇĞİÖŞÜ]{2,10})\s*(\d+[A-Z0-9]*)$/);
+  return match ? `${match[1]} ${match[2]}` : cleaned;
+}
+
+export function normalizeCourseCodeList(raw: string | string[]): string[] {
+  const items = Array.isArray(raw) ? raw : raw.split(",");
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of items) {
+    const normalized = normalizeCourseCodeChip(item);
+    if (!normalized) continue;
+    const compact = normalized.replace(/\s+/g, "");
+    if (seen.has(compact)) continue;
+    seen.add(compact);
+    out.push(normalized);
+  }
+  return out;
 }
 
 

@@ -187,3 +187,39 @@ def test_sync_shifted_course_into_db(sync_db):
     assert len(course.slots) == 3
     assert [s.slot_hour for s in course.slots] == [2, 3, 4]
     assert course.slots[0].room.name == "İB 102"
+
+
+def test_parse_quota_item_fields_preserves_none_for_consent_and_unlimited():
+    from scripts.sync_from_scraper import _parse_quota_item_fields
+
+    consent_fields = _parse_quota_item_fields({
+        "term": "2026/2027-1",
+        "course_code": "CMPE 490",
+        "section": "01",
+        "quota": "30",
+        "current": "10",
+        "is_consent": True,
+    })
+    assert consent_fields is not None
+    assert consent_fields["available"] is None
+
+    unlimited_fields = _parse_quota_item_fields({
+        "term": "2026/2027-1",
+        "course_code": "CMPE 599",
+        "section": "01",
+        "quota": "999",
+        "current": "12",
+        "is_unlimited": True,
+    })
+    assert unlimited_fields is not None
+    assert unlimited_fields["available"] is None
+
+    regular_fields = _parse_quota_item_fields({
+        "term": "2026/2027-1",
+        "course_code": "CMPE 150",
+        "section": "01",
+        "quota": "50",
+        "current": "40",
+    })
+    assert regular_fields is not None
+    assert regular_fields["available"] == 10

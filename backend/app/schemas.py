@@ -1,6 +1,8 @@
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+SessionType = Literal["class", "ps", "lab"]
 
 
 class TermBase(BaseModel):
@@ -38,7 +40,10 @@ class CourseSlotBase(BaseModel):
     day_code: str | None = None
     slot_hour: int | None = None
     slot_title: str | None = None
+    session_type: SessionType = "class"
+    slot_order: int = 0
     room_id: int | None = None
+    instructor_id: int | None = None
 
 class CourseSlot(CourseSlotBase):
     id: int
@@ -60,8 +65,8 @@ class CourseBase(BaseModel):
     section: str | None = None
     title: str | None = None
     instructor_id: int | None = None
-    credits: int | None = None
-    ects: int | None = None
+    credits: float | None = None
+    ects: float | None = None
     delivery_method: str | None = None
     desc_url: str | None = None
     syllabus_url: str | None = None
@@ -163,18 +168,19 @@ class ScheduleOptimizationRequest(BaseModel):
         return self
 
 class TimetableSection(BaseModel):
+    id: int | None = None
     course_code: str
     section: str
     title: str | None = None
     instructor: str | None = None
-    credits: int | None = None
-    ects: int | None = None
+    credits: float | None = None
+    ects: float | None = None
     slots: list[dict[str, Any]] = []
 
 class TimetableCombination(BaseModel):
     score: float
-    total_credits: int
-    total_ects: int
+    total_credits: float
+    total_ects: float
     campus_days: list[str]
     total_gap_hours: int
     sections: list[TimetableSection]

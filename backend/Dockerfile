@@ -8,9 +8,11 @@ RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-reco
     build-essential \
     && rm -rf /var/lib/apt/lists/*
 
-COPY backend/pyproject.toml backend/uv.lock backend/README.md ./
-RUN mkdir app && touch app/__init__.py
-RUN uv pip install --system --no-cache ".[scripts]"
+COPY pyproject.toml uv.lock README.md ./
+COPY backend/pyproject.toml backend/README.md ./backend/
+RUN mkdir -p backend/app && touch backend/app/__init__.py
+RUN uv export --frozen --no-dev --package backend --extra scripts --no-emit-project -o requirements.txt && \
+    uv pip install --system --no-cache --require-hashes -r requirements.txt
 
 FROM python:3.11-slim AS runtime
 WORKDIR /app

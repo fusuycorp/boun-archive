@@ -1,12 +1,17 @@
 import { z } from "zod";
+import { normalizeRoomName, normalizeSessionKind, type SessionKind } from "../slots";
+
+export const SessionKindSchema = z.enum(["class", "ps", "lab"]);
+
+const RawRoomObjectSchema = z.object({
+  id: z.number().optional().nullable(),
+  name: z.string().optional().nullable(),
+  building: z.string().optional().nullable(),
+  capacity: z.number().optional().nullable(),
+});
 
 const RawRoomSchema = z
-  .object({
-    id: z.number().optional().nullable(),
-    name: z.string().optional().nullable(),
-    building: z.string().optional().nullable(),
-    capacity: z.number().optional().nullable(),
-  })
+  .union([z.string(), RawRoomObjectSchema])
   .optional()
   .nullable();
 
@@ -17,6 +22,8 @@ const RawCoursePlannerSlotSchema = z.object({
   slot_hour: z.number().optional().nullable(),
   room_name: z.string().optional().nullable(),
   slot_title: z.string().optional().nullable(),
+  session_type: SessionKindSchema.optional().nullable(),
+  slot_order: z.number().int().optional().nullable(),
   room: RawRoomSchema,
   room_id: z.number().optional().nullable(),
   disabled: z.boolean().optional().default(false),
@@ -29,6 +36,8 @@ export const CoursePlannerSlotSchema = z.object({
   slot_hour: z.number().int().min(1).max(14),
   room_name: z.string().optional().nullable(),
   slot_title: z.string().optional().nullable(),
+  session_type: SessionKindSchema.optional().default("class"),
+  slot_order: z.number().int().optional().nullable(),
   room: RawRoomSchema,
   room_id: z.number().optional().nullable(),
   disabled: z.boolean().optional().default(false),
@@ -80,19 +89,28 @@ export const CoursePlannerItemSchema = z
               s.slot_hour >= 1 &&
               s.slot_hour <= 14
           )
-          .map((s) => ({
+          .map((s, idx) => ({
             ...s,
             day_code: s.day_code.trim(),
-            room_name: s.room_name ?? s.room?.name ?? null,
+            room_name: normalizeRoomName(s.room_name, s.room),
+            room: s.room && typeof s.room === "object" ? s.room : null,
+            session_type: (s.session_type ?? null) as SessionKind | null,
+            slot_order: typeof s.slot_order === "number" ? s.slot_order : idx,
           }))
       ),
   })
   .transform((c) => {
     const resolvedInstructor = c.instructor_name || c.instructor || null;
+    const normalizedSlots = c.slots.map((s, idx) => ({
+      ...s,
+      session_type: normalizeSessionKind(s.session_type, s.slot_title, c.title),
+      slot_order: typeof s.slot_order === "number" ? s.slot_order : idx,
+    }));
     return {
       ...c,
       instructor_name: resolvedInstructor,
       instructor: resolvedInstructor,
+      slots: normalizedSlots,
     };
   });
 

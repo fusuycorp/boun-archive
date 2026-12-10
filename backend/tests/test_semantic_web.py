@@ -157,5 +157,17 @@ def test_mcp_server_tools_execution(client: TestClient):
         res = execute_tool("boun_get_course_history", {"course_code": "CMPE 150"}, db)
         assert res["course_code"] == "CMPE 150"
         assert "history" in res
+        assert res["total_recorded_offerings"] >= 1
+
+        # Compact spacing ("CMPE150") matches spaced "CMPE 150" across all MCP tools
+        hist_compact = execute_tool("boun_get_course_history", {"course_code": "CMPE150"}, db)
+        assert hist_compact["total_recorded_offerings"] == res["total_recorded_offerings"]
+
+        search_compact = execute_tool("boun_search_courses", {"query": "CMPE150"}, db)
+        assert search_compact["count"] >= 1
+        assert search_compact["courses"][0]["course_code"] == "CMPE 150"
+
+        quota_compact = execute_tool("boun_get_course_quota", {"course_code": "CMPE150"}, db)
+        assert len(quota_compact["snapshots"]) >= 1
 
 

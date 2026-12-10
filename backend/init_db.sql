@@ -2,40 +2,40 @@
 CREATE EXTENSION IF NOT EXISTS pg_trgm;
 
 CREATE TABLE IF NOT EXISTS terms (
-    id VARCHAR(15) PRIMARY KEY,
+    id VARCHAR(20) PRIMARY KEY,
     academic_year VARCHAR(9) NOT NULL,
     semester_num INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS departments (
-    kisaadi VARCHAR(10) PRIMARY KEY,
+    kisaadi VARCHAR(16) PRIMARY KEY,
     bolum VARCHAR(100) NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS instructors (
     id SERIAL PRIMARY KEY,
-    full_name VARCHAR(100) UNIQUE NOT NULL
+    full_name VARCHAR(255) UNIQUE NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS rooms (
     id SERIAL PRIMARY KEY,
-    name VARCHAR(50) UNIQUE NOT NULL,
+    name VARCHAR(100) UNIQUE NOT NULL,
     building VARCHAR(50),
     capacity INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS courses (
     id SERIAL PRIMARY KEY,
-    term_id VARCHAR(15) REFERENCES terms(id),
-    dept_kisaadi VARCHAR(10) REFERENCES departments(kisaadi),
-    course_code VARCHAR(20) NOT NULL,
-    section VARCHAR(5),
+    term_id VARCHAR(20) REFERENCES terms(id),
+    dept_kisaadi VARCHAR(16) REFERENCES departments(kisaadi),
+    course_code VARCHAR(32) NOT NULL,
+    section VARCHAR(10),
     title VARCHAR(255),
     instructor_id INTEGER REFERENCES instructors(id),
-    credits INTEGER,
-    ects INTEGER,
-    delivery_method VARCHAR(50),
-    CONSTRAINT uq_courses_term_code_section UNIQUE (term_id, course_code, section)
+    credits NUMERIC(4, 1),
+    ects NUMERIC(4, 1),
+    delivery_method VARCHAR(100),
+    CONSTRAINT uq_courses_term_dept_code_section UNIQUE NULLS NOT DISTINCT (term_id, dept_kisaadi, course_code, section)
 );
 
 CREATE TABLE IF NOT EXISTS course_slots (
@@ -44,7 +44,10 @@ CREATE TABLE IF NOT EXISTS course_slots (
     day_code VARCHAR(10),
     slot_hour INTEGER,
     slot_title VARCHAR(255),
-    room_id INTEGER REFERENCES rooms(id)
+    session_type VARCHAR(16) NOT NULL DEFAULT 'class' CHECK (session_type IN ('class', 'ps', 'lab')),
+    slot_order INTEGER NOT NULL DEFAULT 0,
+    room_id INTEGER REFERENCES rooms(id),
+    instructor_id INTEGER REFERENCES instructors(id)
 );
 
 -- Indices for performance
@@ -63,20 +66,20 @@ CREATE INDEX IF NOT EXISTS idx_courses_code_trgm ON courses USING gin (course_co
 
 CREATE TABLE IF NOT EXISTS quota_snapshots (
     id SERIAL PRIMARY KEY,
-    term_id VARCHAR(15) REFERENCES terms(id),
-    course_code VARCHAR(20) NOT NULL,
-    section VARCHAR(5),
-    department VARCHAR(100),
+    term_id VARCHAR(20) REFERENCES terms(id),
+    course_code VARCHAR(32) NOT NULL,
+    section VARCHAR(10),
+    department VARCHAR(150),
     status VARCHAR(50),
-    quota VARCHAR(20),
-    current VARCHAR(20),
+    quota VARCHAR(32),
+    current VARCHAR(32),
     quota_numeric INTEGER,
     current_numeric INTEGER,
     is_consent BOOLEAN DEFAULT FALSE,
     is_unlimited BOOLEAN DEFAULT FALSE,
     available INTEGER,
     captured_at VARCHAR(50) NOT NULL,
-    CONSTRAINT uq_quota_snapshot_entry UNIQUE (term_id, course_code, section, department, captured_at)
+    CONSTRAINT uq_quota_snapshot_entry UNIQUE NULLS NOT DISTINCT (term_id, course_code, section, department, captured_at)
 );
 
 CREATE INDEX IF NOT EXISTS idx_quota_term ON quota_snapshots(term_id);
@@ -88,15 +91,15 @@ CREATE INDEX IF NOT EXISTS idx_quota_code_term_captured ON quota_snapshots(cours
 
 CREATE TABLE IF NOT EXISTS course_changes (
     id SERIAL PRIMARY KEY,
-    change_type VARCHAR(20) NOT NULL,
-    term_id VARCHAR(15) NOT NULL,
-    dept_kisaadi VARCHAR(10),
-    course_code VARCHAR(20) NOT NULL,
-    section VARCHAR(5),
+    change_type VARCHAR(32) NOT NULL,
+    term_id VARCHAR(20) NOT NULL,
+    dept_kisaadi VARCHAR(16),
+    course_code VARCHAR(32) NOT NULL,
+    section VARCHAR(10),
     timestamp VARCHAR(50) NOT NULL,
     old_value TEXT,
     new_value TEXT,
-    details VARCHAR(255)
+    details TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_changes_term ON course_changes(term_id);
@@ -107,6 +110,6 @@ CREATE INDEX IF NOT EXISTS idx_changes_code_timestamp ON course_changes(course_c
 
 CREATE TABLE IF NOT EXISTS sync_state (
     feed_name VARCHAR(50) PRIMARY KEY,
-    last_cursor VARCHAR(100),
+    last_cursor TEXT,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );

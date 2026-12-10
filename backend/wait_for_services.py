@@ -1,3 +1,4 @@
+import logging
 import os
 import time
 import urllib.parse
@@ -8,6 +9,9 @@ import redis
 from dotenv import load_dotenv
 
 load_dotenv()
+
+logger = logging.getLogger(__name__)
+
 
 def _sanitize_url(raw_url: str) -> str:
     try:
@@ -21,8 +25,11 @@ def _sanitize_url(raw_url: str) -> str:
     except Exception:
         return "[sanitized-url]"
 
+
 def wait_for_postgres(timeout: int = 120):
-    db_url = os.getenv("DATABASE_URL", "postgresql://boun_user:boun_password@localhost/boun_archive")
+    db_url = os.getenv("DATABASE_URL")
+    if not db_url:
+        raise RuntimeError("DATABASE_URL must be set.")
     print(f"Waiting for PostgreSQL to be ready on: {_sanitize_url(db_url)}...")
     start_time = time.time()
     while True:
@@ -37,27 +44,38 @@ def wait_for_postgres(timeout: int = 120):
                 raise e
             time.sleep(1)
 
-def wait_for_meilisearch(timeout: int = 120):
+
+def wait_for_meilisearch(timeout: int = 10, required: bool = False) -> bool:
     meili_url = os.getenv("MEILI_URL", "http://localhost:7700")
     meili_key = os.getenv("MEILI_MASTER_KEY")
     if not meili_key:
-        raise RuntimeError("MEILI_MASTER_KEY must be set.")
+        if required:
+            raise RuntimeError("MEILI_MASTER_KEY must be set.")
+        logger.warning("MEILI_MASTER_KEY is not set; continuing without Meilisearch.")
+        return False
     print(f"Waiting for Meilisearch to be ready on: {_sanitize_url(meili_url)}...")
     client = meilisearch.Client(meili_url, meili_key, timeout=5)
-    start_time = time.time()
+    deadline = time.time() + timeout
+    last_error: Exception | None = None
     while True:
         try:
-            health = client.health()
-            if health.get("status") == "available":
+            if client.health().get("status") == "available":
                 print("Meilisearch is ready!")
-                break
+                return True
         except Exception as e:
-            if time.time() - start_time > timeout:
-                print("Timeout waiting for Meilisearch.")
-                raise e
-        if time.time() - start_time > timeout:
-            raise TimeoutError("Timeout waiting for Meilisearch status=available")
+            last_error = e
+        if time.time() > deadline:
+            if required:
+                if last_error is not None:
+                    raise last_error
+                raise TimeoutError("Timeout waiting for Meilisearch status=available")
+            logger.warning(
+                "Meilisearch unavailable (%s); continuing with PostgreSQL fallback.",
+                last_error or "status!=available",
+            )
+            return False
         time.sleep(1)
+
 
 def wait_for_redis(timeout: int = 120):
     redis_url = os.getenv("REDIS_URL", "redis://localhost:6379")
@@ -74,6 +92,7 @@ def wait_for_redis(timeout: int = 120):
                 print("Timeout waiting for Redis.")
                 raise e
             time.sleep(1)
+
 
 if __name__ == "__main__":
     wait_for_postgres()

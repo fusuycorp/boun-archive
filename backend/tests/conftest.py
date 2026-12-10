@@ -8,7 +8,7 @@ if str(ROOT_DIR) not in sys.path:
 import pytest
 from app import models
 from app.database import Base, get_db
-from app.main import ResponseAwareJsonCoder, app
+from app.main import ResponseAwareJsonCoder, app, custom_key_builder
 from fastapi.testclient import TestClient
 from fastapi_cache import FastAPICache
 from fastapi_cache.backends.inmemory import InMemoryBackend
@@ -32,6 +32,7 @@ def setup_test_environment():
         InMemoryBackend(),
         prefix="test-cache",
         coder=ResponseAwareJsonCoder,
+        key_builder=custom_key_builder,
     )
     
     # Create all DB schema tables
@@ -115,6 +116,16 @@ def setup_test_environment():
     yield
 
     Base.metadata.drop_all(bind=engine)
+
+@pytest.fixture(autouse=True)
+def clear_test_cache():
+    backend = FastAPICache.get_backend()
+    if hasattr(backend, "_store"):
+        backend._store.clear()
+    yield
+    if hasattr(backend, "_store"):
+        backend._store.clear()
+
 
 @pytest.fixture
 def db_session():

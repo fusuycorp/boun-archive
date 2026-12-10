@@ -1,15 +1,21 @@
+import { error } from '@sveltejs/kit';
 import type { PageLoad } from './$types';
 import { API_BASE } from '$lib/config';
 import type { CourseCatalogInfo, CourseHistoryItem, QuotaSnapshot } from '$lib/types';
 
 export const load: PageLoad = async ({ params, fetch }) => {
   const code = params.code || '';
-  const encodedCode = encodeURIComponent(code.trim());
+  const cleanCode = code.trim();
+  if (!cleanCode) {
+    error(404, 'Course not found');
+  }
+  const encodedCode = encodeURIComponent(cleanCode);
 
   let history: CourseHistoryItem[] = [];
   let quotas: QuotaSnapshot[] = [];
   let catalog: CourseCatalogInfo | null = null;
   let loadError: string | null = null;
+  let notFound = false;
 
   try {
     const [histRes, quotaRes, catalogRes] = await Promise.allSettled([
@@ -21,7 +27,7 @@ export const load: PageLoad = async ({ params, fetch }) => {
     if (histRes.status === 'fulfilled' && histRes.value.ok) {
       history = await histRes.value.json();
     } else if (histRes.status === 'fulfilled' && histRes.value.status === 404) {
-      loadError = 'Course history not found';
+      notFound = true;
     } else {
       loadError = 'Failed to fetch course history';
     }
@@ -35,6 +41,10 @@ export const load: PageLoad = async ({ params, fetch }) => {
     }
   } catch (e) {
     loadError = e instanceof Error ? e.message : 'Failed to fetch course data';
+  }
+
+  if (notFound) {
+    error(404, `Course "${cleanCode}" not found`);
   }
 
   return {

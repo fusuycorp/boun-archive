@@ -3,6 +3,8 @@ import urllib.parse
 from datetime import UTC, datetime
 from typing import Any
 
+from .sync import normalize_session_type
+
 DAY_ICAL_MAP = {
     "M": "MO",
     "T": "TU",
@@ -24,6 +26,30 @@ DAY_OFFSET_MAP = {
 }
 
 DEFAULT_BASE_URL = "https://bountools.com"
+
+_SESSION_LABELS: dict[str, str] = {
+    "class": "Class",
+    "ps": "P.S.",
+    "lab": "Lab",
+}
+
+_DAY_JSONLD_MAP: dict[str, str] = {
+    "M": "https://schema.org/Monday",
+    "T": "https://schema.org/Tuesday",
+    "W": "https://schema.org/Wednesday",
+    "Th": "https://schema.org/Thursday",
+    "F": "https://schema.org/Friday",
+    "St": "https://schema.org/Saturday",
+    "Su": "https://schema.org/Sunday",
+}
+
+
+def _resolve_slot_session_type(slot: dict[str, Any], course_title: str | None = None) -> str:
+    return normalize_session_type(
+        slot.get("session_type"),
+        slot.get("slot_title") or slot.get("title"),
+        course_title,
+    )
 
 
 def _boun_org_jsonld(base_url: str = DEFAULT_BASE_URL) -> dict[str, Any]:
@@ -67,9 +93,16 @@ def course_history_to_json_ld(
         slots = item.get("slots", [])
         schedule_slots = []
         for s in slots:
-            hour = s.get("hour")
-            room = s.get("room")
-            slot_entry = {"@type": "Schedule"}
+            day_code = s.get("day") or s.get("day_code")
+            hour = s.get("hour") or s.get("slot_hour")
+            room = s.get("room") or s.get("room_name")
+            session_type = _resolve_slot_session_type(s, item.get("title") or title)
+            slot_entry: dict[str, Any] = {
+                "@type": "Schedule",
+                "name": _SESSION_LABELS[session_type],
+            }
+            if day_code and day_code in _DAY_JSONLD_MAP:
+                slot_entry["byDay"] = _DAY_JSONLD_MAP[day_code]
             if hour:
                 slot_entry["startTime"] = f"{(8 + int(hour)):02d}:00"
                 slot_entry["endTime"] = f"{(9 + int(hour)):02d}:00"
@@ -314,13 +347,20 @@ def generate_course_schedule_ics(
 
             dt_start = f"{first_occurrence.strftime('%Y%m%d')}T{start_hour:02d}0000"
             dt_end = f"{first_occurrence.strftime('%Y%m%d')}T{end_hour:02d}0000"
-            uid = _sanitize_ical_uid(f"{course_code}{sec}-{day_code}-{slot_hour_int}-{idx}@bountools.com")
+            session_type = _resolve_slot_session_type(s, title)
+            session_label = _SESSION_LABELS[session_type]
+            term_token = str(item.get("term_id") or item.get("term") or latest_term or "term").replace("/", "-")
+            uid = _sanitize_ical_uid(
+                f"{course_code}{sec}-{term_token}-{session_type}-{day_code}-{slot_hour_int}-{idx}@bountools.com"
+            )
             location = s.get("room") or s.get("room_name") or "TBA"
 
-            summary_escaped = _escape_ical_text(f"{course_code}{sec} - {title}")
+            summary_tag = f" [{session_label}]" if session_type != "class" else ""
+            summary_escaped = _escape_ical_text(f"{course_code}{sec}{summary_tag} - {title}")
             location_escaped = _escape_ical_text(location)
             desc_escaped = (
                 f"Course: {_escape_ical_text(course_code + sec)}\\n"
+                f"Session: {_escape_ical_text(session_label)}\\n"
                 f"Title: {_escape_ical_text(title)}\\n"
                 f"Instructor: {_escape_ical_text(instructor)}\\n"
                 f"Room: {location_escaped}"
@@ -417,7 +457,8 @@ def _course_instance_to_turtle(
         d_code = s.get("day") or s.get("day_code")
         h = s.get("hour") or s.get("slot_hour")
         r = s.get("room") or s.get("room_name")
-        sched_props = ["a schema:Schedule"]
+        session_type = _resolve_slot_session_type(s, item.get("title") or title)
+        sched_props = ["a schema:Schedule", f'schema:name "{_SESSION_LABELS[session_type]}"']
         if d_code and d_code in DAY_TURTLE_MAP:
             sched_props.append(f"schema:byDay {DAY_TURTLE_MAP[d_code]}")
         if h:

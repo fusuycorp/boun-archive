@@ -4,7 +4,7 @@
   import { API_BASE } from "$lib/config";
   import { fetchJsonCached } from "$lib/cache";
   import { exportToCSV } from "$lib/utils";
-  import { goto } from "$app/navigation";
+  import { afterNavigate, goto } from "$app/navigation";
   import { page } from "$app/state";
   import type { SearchCourseHit, FacetDistribution } from "$lib/types";
   import SearchFacetDrawer from "$lib/components/search/SearchFacetDrawer.svelte";
@@ -35,6 +35,7 @@
   let filterDialog = $state<HTMLDialogElement | null>(null);
 
   let searchAbortController: AbortController | null = null;
+  let debounceTimer: ReturnType<typeof setTimeout> | undefined;
   let searchError = $state<string | null>(null);
   let mounted = false;
 
@@ -76,8 +77,26 @@
     goto(newUrl, { replaceState: true, keepFocus: true, noScroll: true });
   }
 
-  async function performSearch(resetOffset = true) {
+  function syncStateFromUrl(url: URL) {
+    const urlParams = url.searchParams;
+    query = urlParams.get("q") || "";
+    const parsedOffset = Number.parseInt(urlParams.get("offset") || "0", 10);
+    const parsedLimit = Number.parseInt(urlParams.get("limit") || "20", 10);
+    offset = Number.isFinite(parsedOffset) && parsedOffset >= 0 ? Math.min(parsedOffset, 10000) : 0;
+    limit = Number.isFinite(parsedLimit) && parsedLimit >= 1 && parsedLimit <= 200 ? parsedLimit : 20;
+    sortColumn = urlParams.get("sort_by") || "";
+    const rawSortOrder = urlParams.get("sort_order");
+    sortDirection = rawSortOrder === "desc" ? "desc" : "asc";
+    selectedTerms = urlParams.getAll("term");
+    selectedDepts = urlParams.getAll("dept");
+    const rawHasSyllabus = urlParams.get("has_syllabus");
+    onlyWithSyllabus = rawHasSyllabus === "1" || rawHasSyllabus === "true";
+  }
+
+  async function performSearch(resetOffset = true, syncUrl = true) {
     if (!mounted) return;
+    clearTimeout(debounceTimer);
+    debounceTimer = undefined;
     if (searchAbortController) {
       searchAbortController.abort();
     }
@@ -87,8 +106,8 @@
     loading = true;
     searchError = null;
     if (resetOffset) offset = 0;
-    
-    updateURL();
+
+    if (syncUrl) updateURL();
 
     try {
       const params = new URLSearchParams();
@@ -211,36 +230,34 @@
     exportToCSV(exportData, `boun_courses_search_${new Date().toISOString().split('T')[0]}`);
   }
 
-  let debounceTimer: ReturnType<typeof setTimeout> | undefined;
   function handleInput() {
     clearTimeout(debounceTimer);
     debounceTimer = setTimeout(() => performSearch(true), 300);
   }
 
+  afterNavigate(({ type, to }) => {
+    if (!mounted || !to || type === "enter" || type === "goto") return;
+    syncStateFromUrl(to.url);
+    performSearch(false, false);
+  });
+
   onMount(() => {
     mounted = true;
     fetchGlobalFacets();
-    
-    // Parse URL search params on mount
-    const urlParams = page.url.searchParams;
-    query = urlParams.get("q") || "";
-    const parsedOffset = Number.parseInt(urlParams.get("offset") || "0", 10);
-    const parsedLimit = Number.parseInt(urlParams.get("limit") || "20", 10);
-    offset = Number.isFinite(parsedOffset) && parsedOffset >= 0 ? Math.min(parsedOffset, 10000) : 0;
-    limit = Number.isFinite(parsedLimit) && parsedLimit >= 1 && parsedLimit <= 200 ? parsedLimit : 20;
-    sortColumn = urlParams.get("sort_by") || "";
-    const rawSortOrder = urlParams.get("sort_order");
-    sortDirection = rawSortOrder === "desc" ? "desc" : "asc";
-    selectedTerms = urlParams.getAll("term");
-    selectedDepts = urlParams.getAll("dept");
-    const rawHasSyllabus = urlParams.get("has_syllabus");
-    onlyWithSyllabus = rawHasSyllabus === "1" || rawHasSyllabus === "true";
+    syncStateFromUrl(page.url);
+    performSearch(false, false);
 
-    performSearch(false);
+    const desktopMql = window.matchMedia("(min-width: 1024px)");
+    const onDesktopBreakpoint = (e: MediaQueryListEvent) => {
+      if (e.matches) isFilterDrawerOpen = false;
+    };
+    if (desktopMql.matches) isFilterDrawerOpen = false;
+    desktopMql.addEventListener("change", onDesktopBreakpoint);
 
     return () => {
       mounted = false;
       clearTimeout(debounceTimer);
+      desktopMql.removeEventListener("change", onDesktopBreakpoint);
       searchAbortController?.abort();
     };
   });

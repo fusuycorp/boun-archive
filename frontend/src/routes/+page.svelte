@@ -116,6 +116,10 @@
 <svelte:head>
   <title>BOUN Archive • Boğaziçi University Historical Course Catalog & Analytics</title>
   <meta name="description" content="Explore 50+ years of Boğaziçi University course offerings, department evolution trends, instructor histories, classroom schedules, and quota analytics." />
+  <meta property="og:title" content="BOUN Archive • Boğaziçi University Historical Course Catalog & Analytics" />
+  <meta property="og:description" content="Explore 50+ years of Boğaziçi University course offerings, department evolution trends, instructor histories, classroom schedules, and quota analytics." />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://bountools.com/" />
   <link rel="canonical" href="https://bountools.com/" />
 </svelte:head>
 

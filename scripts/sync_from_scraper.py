@@ -12,6 +12,7 @@ from typing import Any
 
 from dotenv import load_dotenv
 from sqlalchemy import create_engine, func, text
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.orm import joinedload, selectinload, sessionmaker
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -24,18 +25,25 @@ from app.models import Course, CourseSlot, Department, Instructor, QuotaSnapshot
 from app.sync import (
     SUBJECT_PREFIX_TO_DEPT,
     VALID_DAYS,
+    _normalize_course_department,
     _resolve_dept_for_course,
     _sanitize_shifted_payload,
     _sync_course_slots,
     _upsert_course,
+    build_upstream_run_meta_json,
+    clean_float,
     clean_int,
+    drain_meili_pending,
+    enqueue_meili_pending,
     ensure_department,
     ensure_instructor,
     ensure_room,
     ensure_schema_columns,
     ensure_term,
     normalize_code,
+    normalize_code_compact,
     normalize_section,
+    normalize_session_type,
     sync_meili_documents,
     upsert_course_catalog,
     wait_meili_tasks,
@@ -50,9 +58,12 @@ __all__ = [
     "VALID_DAYS",
     "StrictRedirectHandler",
     "ScraperClient",
+    "clean_float",
     "clean_int",
     "normalize_code",
+    "normalize_code_compact",
     "normalize_section",
+    "normalize_session_type",
     "ensure_term",
     "ensure_department",
     "ensure_instructor",
@@ -242,8 +253,10 @@ def _parse_quota_item_fields(item: dict[str, Any]) -> dict[str, Any] | None:
             dept_raw = parts[0]
     quota_num = clean_int(item.get("quota_numeric")) if item.get("quota_numeric") is not None else clean_int(item.get("quota"))
     current_num = clean_int(item.get("current_numeric")) if item.get("current_numeric") is not None else clean_int(item.get("current"))
+    is_consent = bool(item.get("is_consent", False))
+    is_unlimited = bool(item.get("is_unlimited", False))
     avail = clean_int(item.get("available"))
-    if avail is None and quota_num is not None and current_num is not None:
+    if avail is None and not is_consent and not is_unlimited and quota_num is not None and current_num is not None:
         avail = max(0, quota_num - current_num)
     return {
         "term_id": term_id,
@@ -256,8 +269,8 @@ def _parse_quota_item_fields(item: dict[str, Any]) -> dict[str, Any] | None:
         "current": str(item.get("current")) if item.get("current") is not None else None,
         "quota_numeric": quota_num,
         "current_numeric": current_num,
-        "is_consent": bool(item.get("is_consent", False)),
-        "is_unlimited": bool(item.get("is_unlimited", False)),
+        "is_consent": is_consent,
+        "is_unlimited": is_unlimited,
         "available": avail,
     }
 
@@ -492,6 +505,32 @@ def _delete_meili_courses(meili_index: Any, deleted_course_ids: set[int], dry_ru
     wait_meili_tasks(meili_index, delete_tasks)
 
 
+def _sync_or_queue_meili(
+    session,
+    meili_index: Any,
+    touched_course_ids: set[int],
+    deleted_course_ids: set[int],
+    dry_run: bool,
+) -> None:
+    if dry_run or (not touched_course_ids and not deleted_course_ids):
+        return
+    if not meili_index:
+        enqueue_meili_pending(session, upsert_ids=touched_course_ids, delete_ids=deleted_course_ids)
+        return
+    pending_deletes = set(deleted_course_ids)
+    pending_upserts = set(touched_course_ids)
+    try:
+        if pending_deletes:
+            _delete_meili_courses(meili_index, pending_deletes, dry_run=False)
+            pending_deletes.clear()
+        if pending_upserts:
+            _sync_touched_meili_courses(session, meili_index, pending_upserts, dry_run=False)
+            pending_upserts.clear()
+    except Exception as exc:
+        logger.warning("Meilisearch sync failed after PG commit; queuing meili_pending: %s", exc)
+        enqueue_meili_pending(session, upsert_ids=pending_upserts, delete_ids=pending_deletes)
+
+
 def sync_deltas_feed(
     session,
     client: ScraperClient,
@@ -554,13 +593,14 @@ def sync_deltas_feed(
         if len(data) < limit or cursor == prev_cursor:
             break
 
-    _delete_meili_courses(meili_index, deleted_course_ids, dry_run)
-    _sync_touched_meili_courses(session, meili_index, touched_course_ids, dry_run)
+    _sync_or_queue_meili(session, meili_index, touched_course_ids, deleted_course_ids, dry_run)
     logger.info("Processed %d delta event(s). Current cursor: %s", total_synced, cursor)
     return total_synced
 
 
-def _fetch_paginated_term_courses(client: ScraperClient, term_id: str) -> list[dict[str, Any]]:
+def _fetch_paginated_term_courses_with_status(
+    client: ScraperClient, term_id: str
+) -> tuple[list[dict[str, Any]], bool]:
     courses_raw: list[dict[str, Any]] = []
     page = 1
     page_size = 200
@@ -569,72 +609,103 @@ def _fetch_paginated_term_courses(client: ScraperClient, term_id: str) -> list[d
             data = client.get("courses", params={"term": term_id, "page": page, "size": page_size})
         except Exception as e:
             logger.error("Error fetching paginated courses for term %s: %s", term_id, e)
-            break
+            return courses_raw, False
         if not data or not isinstance(data, dict):
-            break
+            return courses_raw, False
         items = data.get("items") or []
         if not items:
-            break
+            return courses_raw, True
         courses_raw.extend(items)
         total = data.get("total")
         if (isinstance(total, int) and len(courses_raw) >= total) or len(items) < page_size:
-            break
+            return courses_raw, True
         page += 1
-    return courses_raw
 
 
-def _fetch_term_courses(client: ScraperClient, term_id: str) -> list[dict[str, Any]]:
+def _fetch_paginated_term_courses(client: ScraperClient, term_id: str) -> list[dict[str, Any]]:
+    courses, _ = _fetch_paginated_term_courses_with_status(client, term_id)
+    return courses
+
+
+def _fetch_term_courses_with_status(client: ScraperClient, term_id: str) -> tuple[list[dict[str, Any]], bool]:
     export_term_param = term_id.replace("/", "-")
     for variant in ("corpus", "json"):
         try:
             data = client.get(f"feeds/exports/{export_term_param}/{variant}")
             if isinstance(data, list) and (data or variant == "json"):
-                return data
+                return data, True
         except Exception as e:
             logger.debug("Export feed (%s/%s) unavailable, trying next: %s", export_term_param, variant, e)
-    return _fetch_paginated_term_courses(client, term_id)
+    return _fetch_paginated_term_courses_with_status(client, term_id)
 
 
-def backfill_term(
+def _fetch_term_courses(client: ScraperClient, term_id: str) -> list[dict[str, Any]]:
+    courses, _ = _fetch_term_courses_with_status(client, term_id)
+    return courses
+
+
+def _prune_missing_term_courses(
+    session,
+    term_id: str,
+    incoming_keys: set[tuple[str | None, str, str | None]],
+) -> set[int]:
+    existing_rows = session.query(Course.id, Course.dept_kisaadi, Course.course_code, Course.section).filter(
+        Course.term_id == term_id
+    ).all()
+    pruned_ids = {
+        cid
+        for cid, dept, code, sec in existing_rows
+        if (dept, code, sec) not in incoming_keys
+    }
+    if pruned_ids:
+        id_list = sorted(pruned_ids)
+        session.query(CourseSlot).filter(CourseSlot.course_id.in_(id_list)).delete(synchronize_session=False)
+        session.query(Course).filter(Course.id.in_(id_list)).delete(synchronize_session=False)
+        logger.info("Pruned %d dropped course(s) from term %s.", len(pruned_ids), term_id)
+    return pruned_ids
+
+
+def _backfill_term_impl(
     session,
     client: ScraperClient,
     meili_index=None,
     term_id: str = "2024/2025-1",
-    dry_run: bool = False
-) -> int:
+    dry_run: bool = False,
+    prune_missing: bool = False,
+) -> tuple[int, bool]:
     logger.info("Starting backfill for term: %s", term_id)
     if not dry_run:
         ensure_term(session, term_id)
 
-    courses_raw = _fetch_term_courses(client, term_id)
+    courses_raw, is_complete = _fetch_term_courses_with_status(client, term_id)
     if not courses_raw:
-        logger.warning("No courses retrieved for term: %s", term_id)
-        return 0
+        logger.warning("No courses retrieved for term: %s (is_complete=%s)", term_id, is_complete)
+        return 0, is_complete
 
     logger.info("Retrieved %d courses for term %s. Upserting into PostgreSQL...", len(courses_raw), term_id)
 
-    inst_cache: dict[str, int] = {i.full_name: i.id for i in session.query(Instructor).all()}
-    room_cache: dict[str, int] = {r.name: r.id for r in session.query(Room).all()}
-    dept_cache: dict[str, Department] = {d.kisaadi: d for d in session.query(Department).all()}
-    term_cache: dict[str, Term] = {t.id: t for t in session.query(Term).all()}
+    caches = {
+        "inst": {i.full_name: i.id for i in session.query(Instructor).all()},
+        "room": {r.name: r.id for r in session.query(Room).all()},
+        "dept": {d.kisaadi: d for d in session.query(Department).all()},
+        "term": {t.id: t for t in session.query(Term).all()},
+    }
     catalog_seen: set[str] = set()
     touched_courses: list[Course] = []
+    incoming_keys: set[tuple[str | None, str, str | None]] = set()
 
     for item in courses_raw:
-        snap_inst = dict(inst_cache)
-        snap_room = dict(room_cache)
-        snap_dept = dict(dept_cache)
-        snap_term = dict(term_cache)
+        snaps = {k: dict(v) for k, v in caches.items()}
         snap_catalog = set(catalog_seen)
         try:
             with session.begin_nested():
                 dept_kisaadi = item.get("department")
                 course_code = normalize_code(item.get("course_code"))
                 section = normalize_section(item.get("section"))
-
                 if not course_code:
                     continue
-
+                norm_dept = _normalize_course_department(session, dept_kisaadi, caches["dept"])
+                incoming_keys.add((norm_dept, course_code, section))
                 course = _upsert_course(
                     session=session,
                     term_id=term_id,
@@ -642,40 +713,54 @@ def backfill_term(
                     course_code=course_code,
                     section=section,
                     val_payload=item,
-                    inst_cache=inst_cache,
-                    room_cache=room_cache,
-                    dept_cache=dept_cache,
-                    term_cache=term_cache,
+                    inst_cache=caches["inst"],
+                    room_cache=caches["room"],
+                    dept_cache=caches["dept"],
+                    term_cache=caches["term"],
                     dry_run=dry_run,
                     catalog_seen=catalog_seen,
+                    allow_null_dept_fallback=not (dept_kisaadi and str(dept_kisaadi).strip()),
                 )
                 if course:
                     touched_courses.append(course)
         except Exception as e:
-            inst_cache.clear(); inst_cache.update(snap_inst)
-            room_cache.clear(); room_cache.update(snap_room)
-            dept_cache.clear(); dept_cache.update(snap_dept)
-            term_cache.clear(); term_cache.update(snap_term)
-            catalog_seen.clear(); catalog_seen.update(snap_catalog)
+            for k, snap in snaps.items():
+                caches[k].clear()
+                caches[k].update(snap)
+            catalog_seen.clear()
+            catalog_seen.update(snap_catalog)
             logger.warning("Skipping anomalous course %s in term %s: %s", item.get("course_code"), term_id, e)
+
+    pruned_ids: set[int] = set()
+    if prune_missing and is_complete and courses_raw and not dry_run:
+        pruned_ids = _prune_missing_term_courses(session, term_id, incoming_keys)
 
     if not dry_run:
         session.commit()
-        if meili_index and touched_courses:
-            logger.info("Syncing %d backfilled course(s) to Meilisearch...", len(touched_courses))
-            touched_ids = [c.id for c in touched_courses]
-            for i in range(0, len(touched_ids), 500):
-                batch_ids = touched_ids[i:i+500]
-                updated = session.query(Course).options(
-                    joinedload(Course.term),
-                    joinedload(Course.department),
-                    joinedload(Course.instructor),
-                    selectinload(Course.slots).joinedload(CourseSlot.room)
-                ).filter(Course.id.in_(batch_ids)).all()
-                sync_meili_documents(meili_index, updated)
+        touched_id_set = {c.id for c in touched_courses if c.id is not None} - pruned_ids
+        _sync_or_queue_meili(session, meili_index, touched_id_set, pruned_ids, dry_run=False)
 
     logger.info("Backfill completed for term %s (%d courses upserted).", term_id, len(touched_courses))
-    return len(touched_courses)
+    return len(touched_courses), is_complete
+
+
+def backfill_term(
+    session,
+    client: ScraperClient,
+    meili_index=None,
+    term_id: str = "2024/2025-1",
+    dry_run: bool = False,
+    prune_missing: bool = False,
+) -> int:
+    count, _ = _backfill_term_impl(
+        session,
+        client,
+        meili_index=meili_index,
+        term_id=term_id,
+        dry_run=dry_run,
+        prune_missing=prune_missing,
+    )
+    return count
 
 
 def _fetch_upstream_term_runs(client: ScraperClient) -> dict[str, dict[str, Any]]:
@@ -709,7 +794,7 @@ def _fetch_upstream_term_runs(client: ScraperClient) -> dict[str, dict[str, Any]
 
     for term_id, run in latest_by_term.items():
         total = clean_int(run.get("total_courses"))
-        if total is not None and total > 0:
+        if total is not None and total >= 0:
             runs_by_term[term_id] = {"total": total, "started_at": run.get("started_at") or ""}
     return runs_by_term
 
@@ -754,16 +839,22 @@ def _reconcile_term_offerings(
             "Term '%s' incomplete locally (%d/%d courses). Starting reconciliation backfill...",
             term_id, course_count, upstream_run["total"],
         )
-        synced = backfill_term(session, client, meili_index=meili_index, term_id=term_id, dry_run=dry_run)
-        if not dry_run and synced > 0:
+        synced, is_complete = _backfill_term_impl(
+            session, client, meili_index=meili_index, term_id=term_id, dry_run=dry_run
+        )
+        if not dry_run and is_complete and (synced > 0 or upstream_run["total"] == 0):
             _mark_term_reconciled(session, term_id, upstream_run["started_at"])
         return synced
 
     if course_count == 0 and _last_reconciled_run(session, term_id) is None:
         logger.info("Found new upstream term '%s' with 0 local courses. Starting automatic backfill...", term_id)
-        synced = backfill_term(session, client, meili_index=meili_index, term_id=term_id, dry_run=dry_run)
-        if not dry_run:
-            marker = upstream_run["started_at"] if upstream_run else "zero_upstream_offerings"
+        synced, is_complete = _backfill_term_impl(
+            session, client, meili_index=meili_index, term_id=term_id, dry_run=dry_run
+        )
+        if not dry_run and is_complete and upstream_run is not None:
+            marker = "zero_upstream_offerings" if upstream_run["total"] == 0 else (
+                upstream_run["started_at"] or "zero_upstream_offerings"
+            )
             _mark_term_reconciled(session, term_id, marker)
         return synced
 
@@ -806,38 +897,51 @@ def sync_terms_and_new_offerings(
     return total_synced_courses
 
 
+def _upsert_sync_cursor(session, feed_name: str, cursor_val: str) -> None:
+    state = session.query(SyncState).filter(SyncState.feed_name == feed_name).first()
+    if not state:
+        session.add(SyncState(feed_name=feed_name, last_cursor=cursor_val))
+    else:
+        state.last_cursor = cursor_val
+        state.updated_at = func.now()
+
+
+def _select_upstream_runs(runs: Any) -> tuple[dict[str, Any] | None, str | None]:
+    if not isinstance(runs, list) or not runs:
+        return None, None
+    head_run = runs[0] if isinstance(runs[0], dict) else None
+    completed_ts: str | None = None
+    for r in runs:
+        if isinstance(r, dict) and r.get("status") == "completed" and r.get("completed_at"):
+            completed_ts = r["completed_at"]
+            break
+    if not completed_ts and head_run:
+        completed_ts = head_run.get("completed_at") or head_run.get("started_at")
+    return head_run, completed_ts
+
+
 def sync_upstream_run_metadata(session, client: ScraperClient, dry_run: bool = False) -> dict[str, Any] | None:
     """Fetch latest scrape run execution metadata from upstream boun-scrape."""
     try:
         runs = client.get("feeds/runs", params={"limit": 5})
-        run_ts = None
-        latest_run = None
-        if runs and isinstance(runs, list) and len(runs) > 0:
-            for r in runs:
-                if isinstance(r, dict) and r.get("status") == "completed" and r.get("completed_at"):
-                    latest_run = r
-                    run_ts = r["completed_at"]
-                    break
-            if not run_ts and isinstance(runs[0], dict):
-                latest_run = runs[0]
-                run_ts = latest_run.get("completed_at") or latest_run.get("started_at")
-
+        head_run, run_ts = _select_upstream_runs(runs)
         if not run_ts:
             stats = client.get("stats")
-            if stats and isinstance(stats, dict) and stats.get("last_scraped"):
+            if isinstance(stats, dict) and stats.get("last_scraped"):
                 run_ts = stats["last_scraped"]
-                latest_run = {"status": "completed", "completed_at": run_ts}
+                head_run = head_run or {"status": "completed", "completed_at": run_ts}
 
-        if run_ts and not dry_run:
-            state = session.query(SyncState).filter(SyncState.feed_name == "upstream_run").first()
-            if not state:
-                state = SyncState(feed_name="upstream_run", last_cursor=run_ts)
-                session.add(state)
-            else:
-                state.last_cursor = run_ts
-                state.updated_at = func.now()
-            session.commit()
-        return latest_run
+        if not dry_run:
+            changed = False
+            if run_ts:
+                _upsert_sync_cursor(session, "upstream_run", str(run_ts))
+                changed = True
+            if head_run:
+                _upsert_sync_cursor(session, "upstream_run_meta", build_upstream_run_meta_json(head_run))
+                changed = True
+            if changed:
+                session.commit()
+        return head_run
     except Exception as e:
         logger.warning("Could not fetch upstream scrape runs: %s", e)
     return None
@@ -941,9 +1045,16 @@ def _sync_all_terms(session, client: ScraperClient, meili_index: Any, valid_term
         for idx, term_id in enumerate(valid_terms, start=1):
             logger.info("[%d/%d] Refreshing term: %s...", idx, total_terms_count, term_id)
             try:
-                count = backfill_term(session, client, meili_index=meili_index, term_id=term_id, dry_run=dry_run)
+                count, is_complete = _backfill_term_impl(
+                    session,
+                    client,
+                    meili_index=meili_index,
+                    term_id=term_id,
+                    dry_run=dry_run,
+                    prune_missing=True,
+                )
                 total_upserted += count
-                if not dry_run:
+                if not dry_run and is_complete:
                     _mark_term_reconciled(session, term_id, datetime.now(UTC).isoformat())
                 session.expunge_all()
             except Exception as e:
@@ -987,6 +1098,30 @@ def refresh_all_data(
     return total_upserted
 
 
+def _execute_sync_mode(session, client: ScraperClient, meili_index: Any, args) -> int:
+    if args.mode == "refresh-all":
+        return refresh_all_data(session, client, meili_index=meili_index, dry_run=args.dry_run)
+
+    sync_upstream_run_metadata(session, client, dry_run=args.dry_run)
+    synced_terms = sync_terms_and_new_offerings(session, client, meili_index=meili_index, dry_run=args.dry_run)
+    synced_backfill = 0
+    synced_deltas = 0
+    synced_quotas = 0
+
+    if args.mode == "backfill":
+        synced_backfill = backfill_term(session, client, meili_index, term_id=args.term, dry_run=args.dry_run)
+    elif args.mode == "full":
+        synced_backfill = backfill_term(
+            session, client, meili_index, term_id=args.term, dry_run=args.dry_run, prune_missing=True
+        )
+        synced_deltas = sync_deltas_feed(session, client, meili_index, limit=args.limit, dry_run=args.dry_run)
+        synced_quotas = sync_quota_feed(session, client, limit=args.limit, dry_run=args.dry_run)
+    else:
+        synced_deltas = sync_deltas_feed(session, client, meili_index, limit=args.limit, dry_run=args.dry_run)
+        synced_quotas = sync_quota_feed(session, client, limit=args.limit, dry_run=args.dry_run)
+    return synced_terms + synced_backfill + synced_deltas + synced_quotas
+
+
 def run_sync_cycle(session_factory, client: ScraperClient, meili_index, args) -> None:
     session = session_factory()
     lock_conn, lock_acquired = _acquire_pinned_pg_lock(session)
@@ -996,31 +1131,10 @@ def run_sync_cycle(session_factory, client: ScraperClient, meili_index, args) ->
         return
 
     try:
-        synced_terms = 0
-        synced_backfill = 0
-        synced_deltas = 0
-        synced_quotas = 0
+        if meili_index is not None and not args.dry_run:
+            drain_meili_pending(session, meili_index, dry_run=args.dry_run)
 
-        if args.mode == "refresh-all":
-            synced_backfill = refresh_all_data(session, client, meili_index=meili_index, dry_run=args.dry_run)
-        else:
-            sync_upstream_run_metadata(session, client, dry_run=args.dry_run)
-
-            # 1. Discover upstream terms and backfill any newly scraped semester offerings
-            synced_terms = sync_terms_and_new_offerings(session, client, meili_index=meili_index, dry_run=args.dry_run)
-
-            # 2. Run configured mode
-            if args.mode == "backfill":
-                synced_backfill = backfill_term(session, client, meili_index, term_id=args.term, dry_run=args.dry_run)
-            elif args.mode == "full":
-                synced_backfill = backfill_term(session, client, meili_index, term_id=args.term, dry_run=args.dry_run)
-                synced_deltas = sync_deltas_feed(session, client, meili_index, limit=args.limit, dry_run=args.dry_run)
-                synced_quotas = sync_quota_feed(session, client, limit=args.limit, dry_run=args.dry_run)
-            else:
-                synced_deltas = sync_deltas_feed(session, client, meili_index, limit=args.limit, dry_run=args.dry_run)
-                synced_quotas = sync_quota_feed(session, client, limit=args.limit, dry_run=args.dry_run)
-
-        total_changes = synced_terms + synced_backfill + synced_deltas + synced_quotas
+        total_changes = _execute_sync_mode(session, client, meili_index, args)
 
         if not args.dry_run:
             now_iso = datetime.now(UTC).isoformat()
@@ -1101,6 +1215,51 @@ def _connect_meili_index(meili_url: str, meili_key: str | None) -> Any | None:
         return None
 
 
+def _is_pg_ready(engine, skip_seed_wait: bool) -> bool:
+    inspector = sa_inspect(engine)
+    if not inspector.has_table("alembic_version") or not inspector.has_table("courses"):
+        return False
+    if skip_seed_wait:
+        return True
+    with engine.connect() as conn:
+        if inspector.has_table("sync_state"):
+            seed_cursor = conn.execute(
+                text("SELECT last_cursor FROM sync_state WHERE feed_name = 'historical_seed_v1'")
+            ).scalar()
+            if seed_cursor == "completed":
+                return True
+        course_count = conn.execute(text("SELECT COUNT(*) FROM courses")).scalar() or 0
+        return course_count > 1000
+
+
+def _wait_for_pg_readiness(
+    engine,
+    timeout_seconds: int | None = None,
+    poll_interval: float = 2.0,
+) -> None:
+    """Wait until Alembic migrations and historical seed (unless SKIP_SEED_WAIT) complete on PG."""
+    if getattr(getattr(engine, "dialect", None), "name", None) != "postgresql":
+        return
+    skip_seed_wait = os.getenv("SKIP_SEED_WAIT", "").strip().lower() in ("1", "true", "yes")
+    effective_timeout = (
+        timeout_seconds
+        if timeout_seconds is not None
+        else int(os.getenv("SYNC_READINESS_TIMEOUT", "300"))
+    )
+    deadline = time.monotonic() + max(0, effective_timeout)
+    logger.info("Waiting for PostgreSQL schema/seed readiness (skip_seed_wait=%s)...", skip_seed_wait)
+    while True:
+        try:
+            if _is_pg_ready(engine, skip_seed_wait):
+                logger.info("PostgreSQL schema/seed readiness gate passed.")
+                return
+        except Exception as exc:
+            logger.debug("Readiness probe deferred: %s", exc)
+        if time.monotonic() >= deadline:
+            raise RuntimeError("Timed out waiting for PostgreSQL schema/seed readiness (alembic_version / historical_seed_v1).")
+        time.sleep(poll_interval)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Ingest courses, deltas, and quota snapshots from boun-scrape")
     parser.add_argument("--mode", choices=["incremental", "backfill", "full", "refresh-all"], default="incremental",
@@ -1119,7 +1278,10 @@ def main():
         sys.exit(1)
 
     engine = create_engine(pg_url, pool_pre_ping=True)
-    ensure_schema_columns(engine)
+    if getattr(engine.dialect, "name", None) == "postgresql":
+        _wait_for_pg_readiness(engine)
+    else:
+        ensure_schema_columns(engine)
 
     Session = sessionmaker(bind=engine, expire_on_commit=False)
     client = ScraperClient(base_url=args.scraper_url)

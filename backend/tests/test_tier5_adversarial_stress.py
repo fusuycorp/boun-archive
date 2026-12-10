@@ -422,10 +422,12 @@ class TestQuotaSnapshotDeduplication:
 
         assert len(history) == 3
         assert history[0].current_numeric == 45
+        assert history[0].available == 5
         assert history[1].current_numeric == 50
+        assert history[1].available == 0
         assert history[2].is_consent is True
         assert history[2].quota_numeric == 60
-        assert history[2].available == 10
+        assert history[2].available is None
 
     def test_non_numeric_and_malformed_quota_fields(self, isolated_db: Session):
         """Verify non-numeric strings ('TBA', 'Unlimited', negative values) parse safely."""
@@ -644,7 +646,8 @@ class TestCourseUpsertDepartmentTransitions:
     """Stress tests verifying department updates, null department handling, and slot reconciliation."""
 
     def test_course_upsert_department_migration(self, isolated_db: Session):
-        """A course moving from department CMPE to EE updates dept_kisaadi and foreign key link cleanly."""
+        """Under 4-tuple (term, dept, code, section), distinct departments coexist as separate offerings
+        while a NULL-dept course upgrades in place when allow_null_dept_fallback=True."""
         course = _upsert_course(
             session=isolated_db,
             term_id="2024-2025-1",
@@ -659,8 +662,8 @@ class TestCourseUpsertDepartmentTransitions:
         )
         assert course.dept_kisaadi == "CMPE"
 
-        # Migrate department to EE
-        updated_course = _upsert_course(
+        # Cross-listed EE offering creates a distinct row instead of clobbering CMPE
+        ee_course = _upsert_course(
             session=isolated_db,
             term_id="2024-2025-1",
             dept_kisaadi="EE",
@@ -672,13 +675,37 @@ class TestCourseUpsertDepartmentTransitions:
             dept_cache={},
             term_cache={}
         )
-        assert updated_course.dept_kisaadi == "EE"
-        assert updated_course.id == course.id
+        assert ee_course.dept_kisaadi == "EE"
+        assert ee_course.id != course.id
 
-        # Verify in DB
-        db_course = isolated_db.query(models.Course).filter(models.Course.id == course.id).first()
-        assert db_course.dept_kisaadi == "EE"
-        assert db_course.department.kisaadi == "EE"
+        # NULL-dept course upgrades in place when allow_null_dept_fallback=True
+        legacy_course = _upsert_course(
+            session=isolated_db,
+            term_id="2024-2025-1",
+            dept_kisaadi=None,
+            course_code="HIST 105",
+            section="01",
+            val_payload={"title": "Legacy History", "credits": 3},
+            inst_cache={},
+            room_cache={},
+            dept_cache={},
+            term_cache={}
+        )
+        upgraded = _upsert_course(
+            session=isolated_db,
+            term_id="2024-2025-1",
+            dept_kisaadi="HIST",
+            course_code="HIST 105",
+            section="01",
+            val_payload={"title": "Legacy History Updated", "credits": 3},
+            inst_cache={},
+            room_cache={},
+            dept_cache={},
+            term_cache={},
+            allow_null_dept_fallback=True,
+        )
+        assert upgraded.id == legacy_course.id
+        assert upgraded.dept_kisaadi == "HIST"
 
     def test_course_upsert_with_null_and_empty_department(self, isolated_db: Session):
         """Upserting a course with null or empty department does not crash or corrupt database state."""
@@ -860,3 +887,186 @@ class TestHighVolumeAndMacroAnalytics:
         heatmap_all = MacroEngine.get_scheduling_heatmap(isolated_db, decade=None)
         assert isinstance(heatmap_all, list)
         assert len(heatmap_all) >= 1
+
+
+class TestMilestone4SecurityAndOptimizerContracts:
+    """Verify M4 runtime security hardening, 4-tuple delta ops, and CSP solver fixes."""
+
+    def test_4tuple_room_and_removal_delta_isolation(self, isolated_db: Session):
+        from app.sync import apply_delta_event
+
+        apply_delta_event(
+            isolated_db,
+            {
+                "change_type": "added",
+                "term": "2025-2026-1",
+                "department": "CMPE",
+                "course_code": "CROSS 201",
+                "section": "01",
+                "timestamp": "2026-01-01T10:00:00Z",
+                "new_value": {"course_name": "CMPE Cross", "slots": [{"day": "M", "hour": 1, "room": "OLD1"}]},
+            },
+        )
+        apply_delta_event(
+            isolated_db,
+            {
+                "change_type": "added",
+                "term": "2025-2026-1",
+                "department": "MATH",
+                "course_code": "CROSS 201",
+                "section": "01",
+                "timestamp": "2026-01-01T10:00:00Z",
+                "new_value": {"course_name": "MATH Cross", "slots": [{"day": "T", "hour": 2, "room": "OLD2"}]},
+            },
+        )
+        isolated_db.commit()
+
+        # Room change on MATH does not touch CMPE
+        apply_delta_event(
+            isolated_db,
+            {
+                "change_type": "room_changed",
+                "term": "2025-2026-1",
+                "department": "MATH",
+                "course_code": "CROSS 201",
+                "section": "01",
+                "timestamp": "2026-01-01T11:00:00Z",
+                "new_value": {"rooms": ["NEW_MATH_ROOM"]},
+            },
+        )
+        # Removal of CMPE leaves MATH intact
+        apply_delta_event(
+            isolated_db,
+            {
+                "change_type": "removed",
+                "term": "2025-2026-1",
+                "department": "CMPE",
+                "course_code": "CROSS 201",
+                "section": "01",
+                "timestamp": "2026-01-01T12:00:00Z",
+            },
+        )
+        isolated_db.commit()
+
+        remaining = isolated_db.query(models.Course).filter(models.Course.course_code == "CROSS 201").all()
+        assert len(remaining) == 1
+        assert remaining[0].dept_kisaadi == "MATH"
+        assert remaining[0].slots[0].room.name == "NEW_MATH_ROOM"
+
+    def test_production_runtime_hardening_helpers(self):
+        from app.main import _resolve_cors_origins, _resolve_meili_master_key
+
+        assert _resolve_cors_origins("production", "*", "https://bountools.com") == ["https://bountools.com"]
+        assert _resolve_cors_origins("production", "*,https://app.bountools.com", "https://bountools.com") == [
+            "https://app.bountools.com"
+        ]
+        assert _resolve_cors_origins("development", None, "https://bountools.com") == ["*"]
+        with pytest.raises(RuntimeError, match="MEILI_MASTER_KEY"):
+            _resolve_meili_master_key("production", "")
+        assert _resolve_meili_master_key("production", "real-prod-key") == "real-prod-key"
+
+    def test_csp_solver_tba_non_conflict_compact_code_and_raw_score_order(self, isolated_db: Session):
+        from app import schemas
+        from app.optimizer import SectionSlotData, solve_schedule_csp, solve_schedule_from_sections
+
+        ensure_term(isolated_db, "2026-2027-1")
+        ensure_department(isolated_db, "CMPE")
+        c = models.Course(
+            term_id="2026-2027-1",
+            dept_kisaadi="CMPE",
+            course_code="CMPE 150",
+            section="01",
+            title="Computing",
+            credits=3.5,
+            ects=7.5,
+        )
+        isolated_db.add(c)
+        isolated_db.flush()
+        isolated_db.add(models.CourseSlot(course_id=c.id, day_code="TBA", slot_hour=1))
+        isolated_db.commit()
+
+        # Compact code query 'CMPE150' resolves 'CMPE 150' with float credits/ects
+        res = solve_schedule_csp(
+            isolated_db,
+            schemas.ScheduleOptimizationRequest(term_id="2026-2027-1", target_courses=["CMPE150"]),
+        )
+        assert res.success is True
+        assert res.combinations[0].total_credits == pytest.approx(3.5)
+        assert res.combinations[0].total_ects == pytest.approx(7.5)
+
+        # Two TBA sections at hour=1 do not conflict
+        s_tba1 = SectionSlotData(1, "A 101", "01", "A", "Prof A", 3.0, 5.0, [{"day_code": "TBA", "slot_hour": 1}])
+        s_tba2 = SectionSlotData(2, "B 101", "01", "B", "Prof B", 3.0, 5.0, [{"day_code": "TBA", "slot_hour": 1}])
+        tba_res = solve_schedule_from_sections(
+            {"A 101": [s_tba1], "B 101": [s_tba2]},
+            schemas.ScheduleOptimizationRequest(term_id="2026-2027-1", target_courses=["A 101", "B 101"]),
+        )
+        assert tba_res.success is True
+        assert tba_res.total_combinations_found == 1
+
+        # Negative raw score ordering: -2 gap schedule beats -20 gap schedule (neither tied at 0.0)
+        # 5 campus days = -40; 10 gaps = -50 -> 100 - 40 - 50 = +10; add 12 gaps -> -20 raw vs 15 gaps -> -35 raw
+        # Better: 7 campus days (56) + gaps: sec1 has 10 gaps -> raw = 100 - 56 - 50 = -6; sec2 has 15 gaps -> -31
+        slots_better = [
+            {"day_code": d, "slot_hour": 1} for d in ("M", "T", "W", "Th", "F", "St", "Su")
+        ] + [{"day_code": "M", "slot_hour": 11}]  # 9 gaps -> raw = 100 - 56 - 45 = -1
+        slots_worse = [
+            {"day_code": d, "slot_hour": 1} for d in ("M", "T", "W", "Th", "F", "St", "Su")
+        ] + [{"day_code": "M", "slot_hour": 14}]  # 12 gaps -> raw = 100 - 56 - 60 = -16
+        neg_res = solve_schedule_from_sections(
+            {
+                "X 101": [
+                    SectionSlotData(11, "X 101", "02", "X", "Prof", 3.0, 5.0, slots_worse),
+                    SectionSlotData(10, "X 101", "01", "X", "Prof", 3.0, 5.0, slots_better),
+                ]
+            },
+            schemas.ScheduleOptimizationRequest(term_id="2026-2027-1", target_courses=["X 101"]),
+        )
+        assert neg_res.success is True
+        assert neg_res.combinations[0].sections[0].section == "01"
+        assert neg_res.combinations[0].total_gap_hours == 9
+        assert neg_res.combinations[0].score == 0.0
+
+        # >50 elective groups (C(9, 2) = 36, C(12, 2) = 66 > 50) are not truncated at 50
+        elective_secs = {
+            f"EL {i}": [
+                SectionSlotData(
+                    100 + i,
+                    f"EL {i}",
+                    "01",
+                    f"El {i}",
+                    "Prof",
+                    3.0,
+                    5.0,
+                    [{"day_code": "M", "slot_hour": (i % 10) + 1}],
+                )
+            ]
+            for i in range(12)
+        }
+        many_res = solve_schedule_from_sections(
+            elective_secs,
+            schemas.ScheduleOptimizationRequest(
+                term_id="2026-2027-1",
+                candidate_electives=list(elective_secs.keys()),
+                num_electives_needed=2,
+                max_results=5,
+            ),
+        )
+        assert many_res.success is True
+        assert many_res.total_combinations_found > 50
+
+    def test_optimizer_rate_limiter_returns_429_after_limit(self, isolated_client: TestClient, monkeypatch):
+        from app import main as main_module
+
+        with main_module._optimizer_rate_lock:
+            main_module._optimizer_rate_buckets.clear()
+        monkeypatch.setattr(main_module, "_OPTIMIZER_RATE_LIMIT", 3)
+        payload = {"term_id": "2024-2025-1", "target_courses": ["CMPE 150"]}
+        for _ in range(3):
+            res = isolated_client.post("/v1/optimizer/schedule", json=payload, headers={"X-Forwarded-For": "10.9.9.9"})
+            assert res.status_code == 200
+        blocked = isolated_client.post("/v1/optimizer/schedule", json=payload, headers={"X-Forwarded-For": "10.9.9.9"})
+        assert blocked.status_code == 429
+        assert blocked.headers.get("retry-after") == "60"
+        with main_module._optimizer_rate_lock:
+            main_module._optimizer_rate_buckets.clear()

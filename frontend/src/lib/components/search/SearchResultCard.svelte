@@ -18,7 +18,10 @@
   role="link"
   tabindex="0"
   onclick={gotoCourse}
-  onkeydown={(e) => { if (e.key === 'Enter') gotoCourse(); }}
+  onkeydown={(e) => {
+    if (e.target !== e.currentTarget) return;
+    if (e.key === 'Enter') gotoCourse();
+  }}
   class="bg-white dark:bg-[#121827] p-4 rounded-xl border border-[#e5e0d8] dark:border-[#1e293b] shadow-2xs space-y-3 cursor-pointer hover:border-[#c5a059] dark:hover:border-[#8cc8ea]/50 transition-colors group"
 >
   <div class="flex items-start justify-between gap-2">

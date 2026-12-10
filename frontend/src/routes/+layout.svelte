@@ -19,12 +19,13 @@
 
   import { API_BASE } from "$lib/config";
   import { generateWebSiteJsonLd, serializeJsonLd } from "$lib/semantic";
-  import type { SystemStatus } from "$lib/types";
+  import { computeScrapeFreshness, type StatusFetchState, type SystemStatus } from "$lib/types";
 
   let isDark = $state(false);
   let isMobileDrawerOpen = $state(false);
   let mobileNavDialog = $state<HTMLDialogElement | null>(null);
   let systemStatus = $state<SystemStatus | null>(null);
+  let statusFetchState = $state<StatusFetchState>("loading");
 
   const navItems = [
     { href: "/", label: "Dashboard", icon: LayoutGrid },
@@ -35,82 +36,7 @@
     { href: "/search", label: "Search", icon: Search },
   ];
 
-  const scrapeFreshness = $derived.by(() => {
-    if (!systemStatus) {
-      return { 
-        text: "Scraped: Checking...", 
-        statusClass: "slate", 
-        tooltip: "Checking upstream portal scrape status..." 
-      };
-    }
-
-    const ts = systemStatus?.last_scraped_at || systemStatus?.upstream_scrape_time || systemStatus?.latest_scrape_time;
-    if (!ts) {
-      return { 
-        text: "Scraped: Unknown", 
-        statusClass: "slate", 
-        tooltip: "No recorded portal scrape run available" 
-      };
-    }
-
-    try {
-      const date = new Date(ts.includes("T") ? ts : ts.replace(" ", "T") + "Z");
-      if (isNaN(date.getTime())) {
-        return { 
-          text: `Scraped: ${ts}`, 
-          statusClass: "slate", 
-          tooltip: `Scrape timestamp: ${ts}` 
-        };
-      }
-
-      const now = new Date();
-      const diffMs = now.getTime() - date.getTime();
-      const diffSecs = Math.floor(diffMs / 1000);
-      const diffMins = Math.floor(diffSecs / 60);
-      const diffHours = Math.floor(diffMins / 60);
-      const diffDays = Math.floor(diffHours / 24);
-
-      let text = "Scraped just now";
-      if (diffSecs >= 0 && diffSecs < 60) {
-        text = "Scraped just now";
-      } else if (diffMins > 0 && diffMins < 60) {
-        text = `Scraped ${diffMins}m ago`;
-      } else if (diffHours > 0 && diffHours < 24) {
-        text = `Scraped ${diffHours}h ago`;
-      } else if (diffDays > 0 && diffDays < 7) {
-        text = `Scraped ${diffDays}d ago`;
-      } else {
-        text = `Scraped ${date.toLocaleDateString("en-US", { month: "short", day: "numeric" })}`;
-      }
-
-      let statusClass = "emerald";
-      if (systemStatus?.is_stale || diffHours >= 24) {
-        statusClass = "rose";
-      } else if (diffHours >= 6) {
-        statusClass = "amber";
-      }
-
-      const portalTime = date.toLocaleString("en-US", { 
-        month: "short", 
-        day: "numeric", 
-        year: "numeric",
-        hour: "2-digit", 
-        minute: "2-digit",
-        timeZoneName: "short" 
-      });
-      const syncTs = systemStatus?.last_sync_at || systemStatus?.last_sync_time;
-      const syncTime = syncTs ? new Date(syncTs).toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", timeZoneName: "short" }) : 'Active';
-      const tooltip = `Last Scraper Run: ${portalTime} (${text})\nArchive Sync: ${syncTime}${systemStatus?.is_stale ? ' (Stale >24h)' : ''}`;
-
-      return { text, statusClass, tooltip };
-    } catch {
-      return { 
-        text: `Scraped: ${ts}`, 
-        statusClass: "slate", 
-        tooltip: `Scrape timestamp: ${ts}` 
-      };
-    }
-  });
+  const scrapeFreshness = $derived(computeScrapeFreshness(systemStatus, statusFetchState));
 
   function syncThemeFromEnvironment() {
     let saved: string | null = null;
@@ -136,9 +62,15 @@
       } as RequestInit);
       if (res.ok) {
         systemStatus = await res.json();
+        statusFetchState = "ready";
+      } else if (!systemStatus) {
+        statusFetchState = "error";
       }
     } catch {
-      // Retain existing state on transient fetch failure
+      // Retain existing state on transient fetch failure; mark offline if initial fetch failed
+      if (!systemStatus) {
+        statusFetchState = "error";
+      }
     }
   }
 
@@ -174,6 +106,12 @@
     fetchSystemStatus();
     const statusInterval = setInterval(fetchSystemStatus, 60000);
     const mql = window.matchMedia("(prefers-color-scheme: dark)");
+    const desktopMql = window.matchMedia("(min-width: 1024px)");
+    const onDesktopBreakpoint = (e: MediaQueryListEvent) => {
+      if (e.matches) closeMobileDrawer();
+    };
+    if (desktopMql.matches) closeMobileDrawer();
+
     const onVisibility = () => {
       if (document.visibilityState === "visible") fetchSystemStatus();
     };
@@ -182,12 +120,14 @@
     };
 
     mql.addEventListener("change", syncThemeFromEnvironment);
+    desktopMql.addEventListener("change", onDesktopBreakpoint);
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("storage", onStorage);
 
     return () => {
       clearInterval(statusInterval);
       mql.removeEventListener("change", syncThemeFromEnvironment);
+      desktopMql.removeEventListener("change", onDesktopBreakpoint);
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("storage", onStorage);
     };
@@ -218,7 +158,6 @@
 </script>
 
 <svelte:head>
-  <title>BOUN Archive • Boğaziçi University Academic Catalog</title>
   {@html `<script type="application/ld+json">${serializeJsonLd(generateWebSiteJsonLd())}<\/script>`}
 </svelte:head>
 
@@ -376,6 +315,8 @@
             ? 'text-emerald-800 dark:text-emerald-400'
             : scrapeFreshness.statusClass === 'amber'
             ? 'text-amber-900 dark:text-amber-300'
+            : scrapeFreshness.statusClass === 'slate'
+            ? 'text-[#525f7f] dark:text-slate-400'
             : 'text-rose-800 dark:text-rose-400'
         }">
           <span class="inline-block w-1.5 h-1.5 rounded-full shrink-0 animate-pulse {
@@ -383,6 +324,8 @@
               ? 'bg-emerald-600 dark:bg-emerald-500'
               : scrapeFreshness.statusClass === 'amber'
               ? 'bg-amber-600 dark:bg-amber-500'
+              : scrapeFreshness.statusClass === 'slate'
+              ? 'bg-slate-400 dark:bg-slate-500'
               : 'bg-rose-600 dark:bg-rose-500'
           }"></span>
           <span>{scrapeFreshness.text}</span>

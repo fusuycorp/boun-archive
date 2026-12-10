@@ -18,6 +18,7 @@
   import { fetchJsonCached } from "$lib/cache";
   import { exportToCSV } from "$lib/utils";
   import { resolveRoomLocation } from "$lib/campus";
+  import { normalizeSessionKind, SESSION_KIND_META } from "$lib/slots";
   import type { Term, GhostScheduleItem, FacetDistribution } from "$lib/types";
 
   let terms = $state<Term[]>([]);
@@ -31,9 +32,31 @@
   let selectedDepts = $state<string[]>([]);
   let deptSearch = $state("");
   let isDeptOpen = $state(false);
+  let deptDropdownContainer = $state<HTMLDivElement | null>(null);
   let scheduleData = $state<GhostScheduleItem[]>([]);
   let loading = $state(false);
+  let scheduleError = $state<string | null>(null);
   let scheduleAbortController: AbortController | null = null;
+
+  $effect(() => {
+    if (!isDeptOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        isDeptOpen = false;
+      }
+    };
+    const onPointerDown = (e: PointerEvent) => {
+      if (deptDropdownContainer && !deptDropdownContainer.contains(e.target as Node)) {
+        isDeptOpen = false;
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("pointerdown", onPointerDown);
+    };
+  });
 
   const days = ["M", "T", "W", "Th", "F", "St", "Su"];
   const dayLabels: Record<string, string> = {
@@ -255,6 +278,7 @@
   }
 
   async function fetchInitialData() {
+    scheduleError = null;
     try {
       const [termsData, facetsData] = await Promise.all([
         fetchJsonCached<Term[]>(`${API_BASE}/v1/terms`),
@@ -273,6 +297,7 @@
       }
     } catch (e) {
       console.error("Failed to load classroom schedule data", e);
+      scheduleError = e instanceof Error ? e.message : "Failed to load academic terms and schedule metadata.";
     }
   }
 
@@ -282,6 +307,7 @@
     const controller = new AbortController();
     scheduleAbortController = controller;
     loading = true;
+    scheduleError = null;
     try {
       const params = new URLSearchParams();
       selectedDepts.forEach(d => params.append("dept", d));
@@ -293,10 +319,17 @@
       if (scheduleAbortController !== controller) return;
       if (res.ok) {
         scheduleData = await res.json();
+      } else {
+        scheduleData = [];
+        scheduleError = `Failed to load classroom schedule for ${selectedTerm} (HTTP ${res.status}).`;
       }
     } catch (e) {
       if (e instanceof Error && e.name === "AbortError") return;
       console.error("Failed to fetch classroom schedule", e);
+      if (scheduleAbortController === controller) {
+        scheduleData = [];
+        scheduleError = e instanceof Error ? e.message : `Failed to load classroom schedule for ${selectedTerm}.`;
+      }
     } finally {
       if (scheduleAbortController === controller && !controller.signal.aborted) {
         loading = false;
@@ -327,9 +360,13 @@
         day: s.day_code,
         hour: s.slot_hour,
         course_code: s.course_code,
+        section: s.section || "",
+        session_type: normalizeSessionKind(s.session_type, s.slot_title),
         department: s.dept_kisaadi,
         is_conflict: isConflict ? "YES" : "NO",
-        simultaneous_courses: isConflict ? slots.map(c => c.course_code).join("; ") : ""
+        simultaneous_courses: isConflict
+          ? slots.map(c => `${c.course_code}${c.section ? `.${c.section}` : ""}`).join("; ")
+          : ""
       };
     });
     
@@ -434,9 +471,12 @@
       <!-- Department Multi-select -->
       <div class="flex flex-col space-y-1 relative">
         <span class="font-mono text-[10px] font-bold text-[#525f7f] dark:text-slate-400 uppercase tracking-wider">Department</span>
-        <div class="relative">
-          <button 
+        <div class="relative" bind:this={deptDropdownContainer}>
+          <button
+            type="button"
             onclick={() => isDeptOpen = !isDeptOpen}
+            aria-expanded={isDeptOpen}
+            aria-haspopup="listbox"
             class="w-full flex items-center justify-between p-2 bg-[#faf8f5] border border-[#e5e0d8] rounded-lg text-xs font-semibold text-[#161e2e] outline-hidden hover:border-[#c5a059] transition-colors dark:bg-[#0a0e1a] dark:border-[#1e293b] dark:text-slate-200 cursor-pointer font-mono"
           >
             <span class="truncate">
@@ -446,7 +486,7 @@
           </button>
 
           {#if isDeptOpen}
-            <div class="absolute top-full left-0 mt-2 w-72 max-w-[90vw] bg-white border border-[#e5e0d8] rounded-xl shadow-xl z-50 overflow-hidden dark:bg-[#121827] dark:border-[#1e293b]">
+            <div class="absolute top-full right-0 sm:left-0 md:left-auto md:right-0 mt-2 w-72 max-w-[calc(100vw-2rem)] bg-white border border-[#e5e0d8] rounded-xl shadow-xl z-50 overflow-hidden dark:bg-[#121827] dark:border-[#1e293b]">
               <div class="p-2.5 border-b border-[#e5e0d8] bg-[#f3efe6]/60 dark:border-[#1e293b] dark:bg-[#0a0e1a]">
                 <div class="relative">
                   <Search class="absolute left-2.5 top-1/2 -translate-y-1/2 text-[#525f7f]" size={12} />
@@ -542,7 +582,7 @@
         <span class="font-mono text-[10px] font-bold text-[#525f7f] dark:text-slate-400 uppercase tracking-wider">
           Classroom Schedule Availability
         </span>
-        <div class="grid grid-cols-4 gap-1 bg-[#faf8f5] dark:bg-[#0a0e1a] p-1 rounded-lg border border-[#e5e0d8] dark:border-[#1e293b] font-mono text-xs">
+        <div class="grid grid-cols-2 sm:grid-cols-4 gap-1 bg-[#faf8f5] dark:bg-[#0a0e1a] p-1 rounded-lg border border-[#e5e0d8] dark:border-[#1e293b] font-mono text-xs">
           <button 
             type="button"
             onclick={() => availabilityFilter = "all"}
@@ -581,14 +621,16 @@
           <button 
             type="button"
             onclick={() => availabilityFilter = "conflicts"}
-            class="py-1 rounded text-center font-medium transition-colors cursor-pointer flex items-center justify-center gap-1 {
+            title="{conflictCount} room {conflictCount === 1 ? 'conflict' : 'conflicts'} on {dayLabels[activeDay]}"
+            aria-label="Filter {conflictCount} room {conflictCount === 1 ? 'conflict' : 'conflicts'} on {dayLabels[activeDay]}"
+            class="py-1 px-1 rounded text-center font-medium transition-colors cursor-pointer flex items-center justify-center gap-1 text-[11px] {
               availabilityFilter === 'conflicts' 
                 ? 'bg-amber-600 text-white font-bold shadow-2xs' 
                 : 'text-amber-800 dark:text-amber-400 hover:bg-amber-500/10'
             }"
           >
-            <AlertTriangle size={11} />
-            <span>{conflictCount}</span>
+            <AlertTriangle size={11} class="shrink-0" />
+            <span class="truncate">Conflicts ({conflictCount})</span>
           </button>
         </div>
       </div>
@@ -674,6 +716,20 @@
     <div class="flex flex-col items-center justify-center py-20 bg-white dark:bg-[#121827] rounded-xl border border-[#e5e0d8] dark:border-[#1e293b]">
       <div class="animate-spin rounded-full h-8 w-8 border-3 border-[#e5e0d8] border-t-[#002d72] dark:border-slate-800 dark:border-t-[#8cc8ea] mb-3"></div>
       <p class="text-xs text-[#525f7f] dark:text-slate-400 font-mono">Loading classroom schedules for {selectedTerm}...</p>
+    </div>
+  {:else if scheduleError}
+    <!-- Error State -->
+    <div role="alert" class="bg-white rounded-xl border border-rose-200 p-8 sm:p-12 text-center shadow-2xs dark:bg-[#121827] dark:border-rose-900/50 space-y-3">
+      <AlertTriangle size={30} class="mx-auto text-rose-500 dark:text-rose-400" />
+      <h3 class="font-serif text-lg font-bold text-rose-800 dark:text-rose-300">Unable to Load Classroom Schedule</h3>
+      <p class="font-sans text-xs text-[#525f7f] dark:text-slate-400 max-w-md mx-auto">{scheduleError}</p>
+      <button
+        type="button"
+        onclick={selectedTerm ? fetchSchedule : fetchInitialData}
+        class="px-4 py-2 bg-[#002d72] text-white rounded-lg text-xs font-semibold hover:bg-[#001b44] transition-colors cursor-pointer font-mono"
+      >
+        Retry
+      </button>
     </div>
   {:else if totalVisibleRooms === 0}
     <!-- Empty State -->
@@ -779,24 +835,43 @@
                             <span class="w-1 h-1 rounded-full bg-slate-300 dark:bg-slate-700"></span>
                           </div>
                         {:else if slots.length === 1}
-                          <div class="h-full w-full bg-[#002d72]/10 border border-[#002d72]/20 rounded-lg p-1 flex flex-col justify-center items-center shadow-2xs dark:bg-[#8cc8ea]/15 dark:border-[#8cc8ea]/30">
-                            <span class="font-mono text-[9px] sm:text-[10px] font-bold text-[#002d72] dark:text-[#8cc8ea] leading-tight truncate max-w-[80px]">{slots[0].course_code}</span>
-                            <span class="font-mono text-[7px] sm:text-[8px] text-[#0080c9] dark:text-slate-300 uppercase font-semibold">{slots[0].dept_kisaadi}</span>
+                          {@const slotItem = slots[0]}
+                          {@const slotKind = normalizeSessionKind(slotItem.session_type, slotItem.slot_title)}
+                          {@const slotMeta = SESSION_KIND_META[slotKind]}
+                          <div
+                            class="h-full w-full border rounded-lg p-1 flex flex-col justify-center items-center shadow-2xs {slotMeta.cellClass}"
+                            title="{slotItem.course_code}{slotItem.section ? `.${slotItem.section}` : ''} • {slotMeta.label} ({slotItem.dept_kisaadi})"
+                          >
+                            <span class="font-mono text-[9px] sm:text-[10px] font-bold leading-tight truncate max-w-[85px]">
+                              {slotItem.course_code}{slotItem.section ? `.${slotItem.section}` : ""}
+                            </span>
+                            <div class="flex items-center gap-1 mt-0.5">
+                              {#if slotKind !== "class"}
+                                <span class="font-mono text-[7px] font-bold uppercase px-1 rounded border {slotMeta.badgeClass}">
+                                  {slotMeta.shortLabel}
+                                </span>
+                              {/if}
+                              <span class="font-mono text-[7px] sm:text-[8px] opacity-80 uppercase font-semibold">{slotItem.dept_kisaadi}</span>
+                            </div>
                           </div>
                         {:else}
                           <!-- Multi-Course Collision / Double Booking -->
                           <div 
                             class="h-full w-full bg-amber-500/15 border border-amber-500/70 rounded-lg p-1 flex flex-col justify-between items-center shadow-2xs dark:bg-amber-950/50 dark:border-amber-500/70 relative overflow-hidden"
-                            title="Conflict: {slots.map(s => `${s.course_code} (${s.dept_kisaadi})`).join(' vs ')}"
+                            title="Conflict: {slots.map(s => {
+                              const k = normalizeSessionKind(s.session_type, s.slot_title);
+                              return `${s.course_code}${s.section ? `.${s.section}` : ''} [${SESSION_KIND_META[k].label}] (${s.dept_kisaadi})`;
+                            }).join(' vs ')}"
                           >
                             <div class="flex items-center space-x-0.5 text-[7px] font-bold text-amber-700 dark:text-amber-300 uppercase leading-none mb-0.5">
                               <AlertTriangle size={8} class="text-amber-600 dark:text-amber-400 shrink-0" />
                               <span>Conflict ({slots.length})</span>
                             </div>
                             <div class="w-full flex flex-col items-center gap-0.5 overflow-hidden">
-                              {#each slots as slot, sIdx (`${slot.course_code}-${slot.dept_kisaadi}-${sIdx}`)}
-                                <div class="font-mono text-[8px] sm:text-[9px] font-bold text-amber-950 dark:text-amber-100 truncate max-w-[85px] leading-tight">
-                                  {slot.course_code} <span class="text-[7px] font-normal text-amber-800 dark:text-amber-300">({slot.dept_kisaadi})</span>
+                              {#each slots as slot, sIdx (`${slot.course_code}-${slot.section ?? ""}-${slot.session_type ?? ""}-${slot.dept_kisaadi}-${sIdx}`)}
+                                {@const cKind = normalizeSessionKind(slot.session_type, slot.slot_title)}
+                                <div class="font-mono text-[8px] sm:text-[9px] font-bold text-amber-950 dark:text-amber-100 truncate max-w-[88px] leading-tight">
+                                  {slot.course_code}{slot.section ? `.${slot.section}` : ""}{#if cKind !== "class"} <span class="text-[7px] uppercase">[{SESSION_KIND_META[cKind].shortLabel}]</span>{/if} <span class="text-[7px] font-normal text-amber-800 dark:text-amber-300">({slot.dept_kisaadi})</span>
                                 </div>
                               {/each}
                             </div>

@@ -6,19 +6,19 @@ services:
     command:
       - "postgres"
       - "-c"
-      - "max_connections=250"
+      - "max_connections=150"
       - "-c"
-      - "shared_buffers=2GB"
+      - "shared_buffers=1GB"
       - "-c"
-      - "effective_cache_size=6GB"
+      - "effective_cache_size=2500MB"
       - "-c"
-      - "work_mem=64MB"
+      - "work_mem=16MB"
       - "-c"
-      - "maintenance_work_mem=512MB"
+      - "maintenance_work_mem=256MB"
       - "-c"
-      - "min_wal_size=1GB"
+      - "min_wal_size=512MB"
       - "-c"
-      - "max_wal_size=4GB"
+      - "max_wal_size=2GB"
     environment:
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
@@ -105,10 +105,11 @@ services:
     image: ${BACKEND_IMAGE:-registry.bogazici.app/budok/boun-archive-backend:latest}
     command: ["python", "scripts/init_all.py"]
     environment:
-      DATABASE_URL: ${DATABASE_URL:-postgresql://boun_user:boun_password@db:5432/boun_archive}
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL must be set}
       MEILI_URL: ${MEILI_URL:-http://meilisearch:7700}
-      MEILI_MASTER_KEY: ${MEILI_MASTER_KEY}
+      MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:?MEILI_MASTER_KEY must be set}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      ENVIRONMENT: ${ENVIRONMENT:-production}
     networks:
       - backend_net
     deploy:
@@ -131,10 +132,11 @@ services:
     image: ${BACKEND_IMAGE:-registry.bogazici.app/budok/boun-archive-backend:latest}
     command: ["python", "scripts/sync_from_scraper.py", "--mode", "incremental", "--daemon", "--daemon-interval", "60"]
     environment:
-      DATABASE_URL: ${DATABASE_URL:-postgresql://boun_user:boun_password@db:5432/boun_archive}
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL must be set}
       MEILI_URL: ${MEILI_URL:-http://meilisearch:7700}
-      MEILI_MASTER_KEY: ${MEILI_MASTER_KEY}
+      MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:?MEILI_MASTER_KEY must be set}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      ENVIRONMENT: ${ENVIRONMENT:-production}
       SCRAPER_API_URL: ${SCRAPER_API_URL:-https://scraper.bountools.com/api/v1}
       SCRAPER_FEED_TOKEN: ${SCRAPER_FEED_TOKEN:-}
     networks:
@@ -163,6 +165,7 @@ services:
       MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:?MEILI_MASTER_KEY must be set}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379}
       ENVIRONMENT: ${ENVIRONMENT:-production}
+      CORS_ORIGINS: ${CORS_ORIGINS:-}
       WEBHOOK_SECRET: ${WEBHOOK_SECRET:?WEBHOOK_SECRET must be set}
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-https://bountools.com}
       PORT: ${BACKEND_PORT:-8000}

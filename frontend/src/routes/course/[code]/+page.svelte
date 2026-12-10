@@ -21,7 +21,19 @@
   import { formatSlotTime } from "$lib/utils";
   import { generateCourseJsonLd, serializeJsonLd } from "$lib/semantic";
   import { generateICS, downloadICS } from "$lib/ical";
-  import type { QuotaSnapshot, CourseHistoryItem, CourseCatalogInfo, CourseSyllabusDetail } from "$lib/types";
+  import {
+    normalizeRoomName,
+    normalizeSessionKind,
+    SESSION_KIND_META,
+    sortSlotsCanonically
+  } from "$lib/slots";
+  import {
+    formatQuotaPresentation,
+    type QuotaSnapshot,
+    type CourseHistoryItem,
+    type CourseCatalogInfo,
+    type CourseSyllabusDetail
+  } from "$lib/types";
   import type { PageData } from "./$types";
 
   type SyllabusModalState =
@@ -361,13 +373,22 @@
 
         <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-4">
           {#each quotas as q}
+            {@const quotaMeta = formatQuotaPresentation(q)}
             <div class="bg-[#faf8f5] dark:bg-[#0a0e1a] rounded-xl border border-[#e5e0d8] dark:border-[#1e293b] p-4 space-y-3 shadow-2xs">
               <div class="flex items-center justify-between">
                 <span class="px-2 py-0.5 bg-[#e5e0d8] dark:bg-slate-800 text-[#161e2e] dark:text-slate-200 font-mono text-xs font-bold rounded">
                   Sec {q.section || '01'}
                 </span>
-                <span class="font-mono text-[11px] font-semibold px-2 py-0.5 rounded border {q.status === 'Open' || (q.available ?? 0) > 0 ? 'bg-emerald-500/10 text-emerald-800 border-emerald-600/20 dark:text-emerald-400' : 'bg-rose-500/10 text-rose-800 border-rose-600/20 dark:text-rose-400'}">
-                  {q.status || (q.available && q.available > 0 ? 'Open' : 'Full')}
+                <span class="font-mono text-[11px] font-semibold px-2 py-0.5 rounded border {
+                  quotaMeta.badgeTone === 'emerald'
+                    ? 'bg-emerald-500/10 text-emerald-800 border-emerald-600/20 dark:text-emerald-400'
+                    : quotaMeta.badgeTone === 'sky'
+                    ? 'bg-sky-500/10 text-sky-900 border-sky-600/20 dark:text-sky-300'
+                    : quotaMeta.badgeTone === 'amber'
+                    ? 'bg-amber-500/10 text-amber-900 border-amber-600/20 dark:text-amber-300'
+                    : 'bg-rose-500/10 text-rose-800 border-rose-600/20 dark:text-rose-400'
+                }">
+                  {quotaMeta.badgeText}
                 </span>
               </div>
 
@@ -386,8 +407,19 @@
                 </div>
                 <div class="p-1.5 bg-white dark:bg-[#121827] rounded border border-[#e5e0d8] dark:border-[#1e293b]">
                   <span class="block text-[8px] uppercase font-bold text-[#525f7f]">Available</span>
-                  <span class="text-xs sm:text-sm font-bold {q.available && q.available > 0 ? 'text-emerald-800 dark:text-emerald-400' : 'text-[#525f7f]'}">
-                    {q.available ?? '0'}
+                  <span
+                    title={q.is_unlimited ? 'Unlimited quota' : undefined}
+                    class="text-xs sm:text-sm font-bold {
+                      quotaMeta.availableTone === 'emerald'
+                        ? 'text-emerald-800 dark:text-emerald-400'
+                        : quotaMeta.availableTone === 'sky'
+                        ? 'text-sky-800 dark:text-sky-300'
+                        : quotaMeta.availableTone === 'amber'
+                        ? 'text-amber-800 dark:text-amber-300'
+                        : 'text-[#525f7f]'
+                    }"
+                  >
+                    {quotaMeta.availableText}
                   </span>
                 </div>
               </div>
@@ -449,15 +481,28 @@
                     <div class="w-full">
                       <p class="font-mono text-[9px] text-[#525f7f] uppercase tracking-wider">Schedule & Room</p>
                       <div class="space-y-1 mt-1 font-mono">
-                        {#each section.slots as slot}
-                          <div class="flex items-center justify-between text-xs bg-[#faf8f5] p-1.5 rounded dark:bg-[#0a0e1a] border border-[#e5e0d8] dark:border-[#1e293b]">
-                             <div class="flex items-center space-x-1.5">
-                                <span class="font-bold text-[#002d72] dark:text-[#8cc8ea] w-4">{slot.day}</span>
-                                <time class="text-[#525f7f] dark:text-slate-400">{formatSlotTime(slot.hour)}</time>
+                        {#each sortSlotsCanonically(section.slots, section.title || latestInfo?.title) as slot, slotIdx (`${slot.day}-${slot.hour}-${slot.session_type ?? slot.title ?? ""}-${slot.room ?? ""}-${slotIdx}`)}
+                          {@const kind = normalizeSessionKind(slot.session_type, slot.title, section.title || latestInfo?.title)}
+                          {@const kindMeta = SESSION_KIND_META[kind]}
+                          {@const roomName = normalizeRoomName(slot.room)}
+                          <div class="flex items-center justify-between gap-2 text-xs bg-[#faf8f5] p-1.5 rounded dark:bg-[#0a0e1a] border border-[#e5e0d8] dark:border-[#1e293b]">
+                             <div class="flex items-center space-x-1.5 min-w-0">
+                                <span class="font-bold text-[#002d72] dark:text-[#8cc8ea] w-5 shrink-0">{slot.day}</span>
+                                <time class="text-[#525f7f] dark:text-slate-400 whitespace-nowrap">{formatSlotTime(slot.hour)}</time>
+                                <span class="px-1.5 py-0.5 rounded border text-[9px] font-bold uppercase tracking-wider shrink-0 {kindMeta.badgeClass}">
+                                  {kindMeta.label}
+                                </span>
                              </div>
-                             <div class="flex items-center space-x-1 text-[#525f7f] truncate max-w-[100px]">
+                             <div
+                               class="flex items-center space-x-1 text-[#525f7f] dark:text-slate-300 truncate max-w-[120px] shrink-0"
+                               title={roomName ?? "TBA (Room Unassigned)"}
+                             >
                                 <MapPin size={9} class="shrink-0" />
-                                <span class="truncate font-semibold">{slot.room}</span>
+                                {#if roomName}
+                                  <span class="truncate font-semibold">{roomName}</span>
+                                {:else}
+                                  <span class="italic text-amber-700 dark:text-amber-400 font-medium">TBA</span>
+                                {/if}
                              </div>
                           </div>
                         {/each}

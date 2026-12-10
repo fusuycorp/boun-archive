@@ -13,7 +13,7 @@ from _pathutil import add_import_paths
 add_import_paths()
 
 from app.models import Course, CourseCatalog, CourseSlot
-from app.sync import _build_meili_document, _extract_meili_task_uid, wait_meili_tasks
+from app.sync import _build_meili_document, _extract_meili_task_uid, normalize_code_compact, wait_meili_tasks
 
 from scripts.sync_from_scraper import invalidate_redis_cache
 
@@ -118,10 +118,14 @@ def _configure_meili_index(client, index) -> None:
 
 def _push_course_chunks(client, index, session) -> int:
     print("Fetching catalog descriptions and courses from PostgreSQL...")
-    catalog_map = {
-        code: (text_val or "")[:4000]
-        for code, text_val in session.query(CourseCatalog.course_code, CourseCatalog.canonical_text).all()
-    }
+    catalog_map: dict[str, str] = {}
+    for code, text_val in session.query(CourseCatalog.course_code, CourseCatalog.canonical_text).all():
+        snippet = (text_val or "")[:4000]
+        if code:
+            catalog_map[code] = snippet
+            compact = normalize_code_compact(code)
+            if compact:
+                catalog_map[compact] = snippet
     query = session.query(Course).options(
         joinedload(Course.term),
         joinedload(Course.department),

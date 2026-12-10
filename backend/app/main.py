@@ -4,11 +4,16 @@ import json
 import logging
 import os
 import re
+import threading
 import time
-from contextlib import asynccontextmanager, suppress
+import urllib.parse
+from collections import OrderedDict, deque
+from collections.abc import Callable
+from contextlib import asynccontextmanager, contextmanager, suppress
 from datetime import UTC, datetime
 from typing import Any, Literal
 
+import httpx
 import meilisearch
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -18,14 +23,19 @@ from fastapi_cache import FastAPICache
 from fastapi_cache.backends.redis import RedisBackend
 from fastapi_cache.coder import JsonCoder
 from fastapi_cache.decorator import cache
-from meilisearch.errors import MeilisearchApiError, MeilisearchError
+from meilisearch.errors import MeilisearchApiError
 from redis import asyncio as aioredis
 from sqlalchemy import func, or_, text
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.orm import Session, defer, joinedload, selectinload
 
 from . import database, models, schemas
 from .analytics import MacroEngine
-from .optimizer import solve_schedule_csp
+from .optimizer import (
+    fetch_course_sections,
+    prepare_requested_course_codes,
+    solve_schedule_from_sections,
+)
 from .semantic import (
     course_history_to_json_ld,
     course_history_to_turtle,
@@ -40,6 +50,9 @@ from .semantic import (
 from .sync import (
     apply_deltas_batch,
     ensure_schema_columns,
+    normalize_code,
+    normalize_code_compact,
+    normalize_section,
     record_scrape_summary,
     verify_webhook_signature,
     wait_meili_tasks,
@@ -141,78 +154,155 @@ def custom_key_builder(
     ).hexdigest()
     return f"{namespace}:v2:{cache_key}"
 
-def _trigger_initial_meili_sync_if_empty() -> None:
+_MEILI_BOOT_ADVISORY_LOCK_ID = 4288193
+
+
+def _acquire_meili_boot_lock() -> tuple[Any | None, bool]:
+    """Acquire an exclusive PostgreSQL advisory lock so only one worker boots Meilisearch."""
+    try:
+        if database.engine.dialect.name != "postgresql":
+            return None, True
+        conn = database.engine.connect()
+        acquired = bool(
+            conn.execute(
+                text("SELECT pg_try_advisory_lock(:lock_id)"),
+                {"lock_id": _MEILI_BOOT_ADVISORY_LOCK_ID},
+            ).scalar()
+        )
+        if not acquired:
+            conn.close()
+            return None, False
+        return conn, True
+    except Exception as exc:
+        logger.warning("Meilisearch boot lock check skipped (%s); proceeding.", exc)
+        return None, True
+
+
+def _release_meili_boot_lock(lock_conn: Any | None) -> None:
+    if lock_conn is None:
+        return
+    try:
+        lock_conn.execute(
+            text("SELECT pg_advisory_unlock(:lock_id)"),
+            {"lock_id": _MEILI_BOOT_ADVISORY_LOCK_ID},
+        )
+    except Exception:
+        pass
+    finally:
+        lock_conn.close()
+
+
+def _run_initial_meili_sync_with_lock(lock_conn: Any | None) -> None:
+    try:
+        from scripts.sync_meilisearch import sync_meilisearch
+
+        sync_meilisearch(force=True)
+    except Exception as sync_err:
+        logger.warning("Initial Meilisearch sync failed: %s", sync_err)
+    finally:
+        _release_meili_boot_lock(lock_conn)
+
+
+def _trigger_initial_meili_sync_if_empty(lock_conn: Any | None = None) -> bool:
+    """Spawn background Meilisearch sync if index is empty; returns True if thread owns lock_conn."""
     try:
         stats = MEILI_CLIENT.index("courses").get_stats()
         doc_count = getattr(stats, "number_of_documents", None)
         if doc_count is None and isinstance(stats, dict):
             doc_count = stats.get("numberOfDocuments", 0)
         if doc_count != 0:
-            return
+            return False
         logger.info("Meilisearch 'courses' index has 0 documents. Triggering background sync from PostgreSQL...")
         import sys
-        import threading
         from pathlib import Path
 
         root_path = str(Path(__file__).resolve().parent.parent)
         if root_path not in sys.path:
             sys.path.insert(0, root_path)
-        try:
-            from scripts.sync_meilisearch import sync_meilisearch
-
-            threading.Thread(target=sync_meilisearch, kwargs={"force": True}, daemon=True).start()
-        except Exception as sync_err:
-            logger.warning("Could not import or start sync_meilisearch: %s", sync_err)
+        threading.Thread(
+            target=_run_initial_meili_sync_with_lock,
+            args=(lock_conn,),
+            daemon=True,
+        ).start()
+        return True
     except Exception as e:
         logger.warning("Meilisearch stats check failed on startup: %s", e)
+        return False
+
+
+def _configure_meili_boot_index() -> None:
+    try:
+        create_task = MEILI_CLIENT.create_index("courses", {"primaryKey": "id"})
+        wait_meili_tasks(MEILI_CLIENT, [create_task], timeout_in_ms=30000)
+    except MeilisearchApiError as e:
+        if e.code != "index_already_exists":
+            logger.error("Failed to create Meilisearch 'courses' index: %s", e)
+    except RuntimeError as e:
+        if "index_already_exists" not in str(e):
+            logger.error("Failed to create Meilisearch 'courses' index: %s", e)
+
+    settings_task = MEILI_CLIENT.index("courses").update_settings(
+        {
+            "filterableAttributes": [
+                "term",
+                "dept_code",
+                "department",
+                "instructor",
+                "instructor_id",
+                "delivery_method",
+                "has_syllabus",
+            ],
+            "searchableAttributes": [
+                "course_code",
+                "title",
+                "instructor",
+                "department",
+                "catalog_text",
+                "syllabus_snippet",
+            ],
+            "faceting": {"maxValuesPerFacet": 10000},
+            "pagination": {"maxTotalHits": 200000},
+            "sortableAttributes": ["term", "course_code", "title", "instructor", "credits", "ects"],
+        }
+    )
+    wait_meili_tasks(MEILI_CLIENT, [settings_task], timeout_in_ms=30000)
 
 
 def _init_meilisearch_on_boot() -> None:
+    if not MEILI_MASTER_KEY:
+        logger.warning("MEILI_MASTER_KEY is unset; skipping Meilisearch boot initialization.")
+        return
+    lock_conn, acquired = _acquire_meili_boot_lock()
+    if not acquired:
+        logger.info("Another worker holds Meilisearch boot lock; skipping duplicate boot init.")
+        return
+    lock_transferred = False
     try:
-        try:
-            create_task = MEILI_CLIENT.create_index("courses", {"primaryKey": "id"})
-            wait_meili_tasks(MEILI_CLIENT, [create_task], timeout_in_ms=30000)
-        except MeilisearchApiError as e:
-            if e.code != "index_already_exists":
-                logger.error("Failed to create Meilisearch 'courses' index: %s", e)
-        except RuntimeError as e:
-            if "index_already_exists" not in str(e):
-                logger.error("Failed to create Meilisearch 'courses' index: %s", e)
-
-        settings_task = MEILI_CLIENT.index("courses").update_settings(
-            {
-                "filterableAttributes": [
-                    "term",
-                    "dept_code",
-                    "department",
-                    "instructor",
-                    "instructor_id",
-                    "delivery_method",
-                    "has_syllabus",
-                ],
-                "searchableAttributes": [
-                    "course_code",
-                    "title",
-                    "instructor",
-                    "department",
-                    "catalog_text",
-                    "syllabus_snippet",
-                ],
-                "faceting": {"maxValuesPerFacet": 10000},
-                "pagination": {"maxTotalHits": 200000},
-                "sortableAttributes": ["term", "course_code", "title", "instructor", "credits", "ects"],
-            }
-        )
-        wait_meili_tasks(MEILI_CLIENT, [settings_task], timeout_in_ms=30000)
-        _trigger_initial_meili_sync_if_empty()
+        _configure_meili_boot_index()
+        lock_transferred = _trigger_initial_meili_sync_if_empty(lock_conn)
     except Exception as e:
         logger.warning("Meilisearch setup/configuration encountered an issue on startup: %s", e)
+    finally:
+        if not lock_transferred:
+            _release_meili_boot_lock(lock_conn)
+
+
+def _check_startup_schema() -> None:
+    dialect_name = getattr(getattr(database.engine, "dialect", None), "name", None)
+    if dialect_name == "postgresql":
+        if not sa_inspect(database.engine).has_table("alembic_version"):
+            logger.warning(
+                "PostgreSQL alembic_version table missing on startup; skipping runtime DDL (init_all.py owns schema)."
+            )
+        return
+    ensure_schema_columns(database.engine)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     redis_url = os.getenv("REDIS_URL", "redis://localhost:6379")
     redis = aioredis.from_url(redis_url, socket_timeout=5, socket_connect_timeout=5)
+    app.state.redis = redis
     FastAPICache.init(
         RedisBackend(redis),
         prefix="fastapi-cache",
@@ -221,21 +311,20 @@ async def lifespan(app: FastAPI):
     )
 
     try:
-        await asyncio.to_thread(ensure_schema_columns, database.engine)
+        await asyncio.to_thread(_check_startup_schema)
     except Exception as e:
-        logger.warning("Schema column check skipped on startup: %s", e)
+        logger.warning("Schema check skipped on startup: %s", e)
 
     await asyncio.to_thread(_init_meilisearch_on_boot)
 
     # Start background scraper sync on boot only if explicitly enabled (sync_worker handles daemon sync in cluster)
     if os.getenv("ENABLE_BOOT_SYNC", "").lower() in ("true", "1", "yes"):
-        import threading
-
         threading.Thread(target=_run_scraper_sync_job, kwargs={"mode": "incremental"}, daemon=True).start()
 
     try:
         yield
     finally:
+        app.state.redis = None
         if hasattr(redis, "aclose"):
             await redis.aclose()
         elif hasattr(redis, "close"):
@@ -272,20 +361,47 @@ def _run_scraper_sync_job(term_id: str | None = None, mode: str = "incremental")
     except Exception as e:
         logger.error("Background scraper sync execution failed: %s", e)
 
+def _resolve_environment() -> str:
+    return os.getenv("ENVIRONMENT", "development").strip().lower() or "development"
+
+
+def _resolve_cors_origins(environment: str, raw_cors: str | None, public_base_url: str) -> list[str]:
+    origins = [origin.strip() for origin in (raw_cors or "").split(",") if origin.strip()]
+    if environment == "production":
+        filtered = [o for o in origins if o != "*"]
+        if "*" in origins:
+            logger.warning("Wildcard '*' CORS_ORIGINS disallowed in production; using explicit origin.")
+        return filtered or [public_base_url]
+    return origins or ["*"]
+
+
+def _resolve_meili_master_key(environment: str, raw_key: str | None) -> str:
+    clean = (raw_key or "").strip()
+    if clean:
+        return clean
+    if environment == "production":
+        raise RuntimeError("MEILI_MASTER_KEY must be set when ENVIRONMENT=production.")
+    return "boun_meili_master_key"
+
+
+ENVIRONMENT = _resolve_environment()
+IS_PRODUCTION = ENVIRONMENT == "production"
+PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://bountools.com").strip().rstrip("/") or "https://bountools.com"
+
 app = FastAPI(
     title="BOUN Archive API",
     description="Open Data & Semantic Linked Data API for Boğaziçi University's academic catalog, course history, schedules, and quota analytics.",
     version="1.0.0",
-    docs_url="/docs",
-    redoc_url="/redoc",
-    openapi_url="/openapi.json",
-    lifespan=lifespan
+    docs_url=None if IS_PRODUCTION else "/docs",
+    redoc_url=None if IS_PRODUCTION else "/redoc",
+    openapi_url=None if IS_PRODUCTION else "/openapi.json",
+    lifespan=lifespan,
 )
 
 # Middlewares
 app.add_middleware(GZipMiddleware, minimum_size=1000)
 
-cors_origins = [origin.strip() for origin in os.getenv("CORS_ORIGINS", "*").split(",") if origin.strip()]
+cors_origins = _resolve_cors_origins(ENVIRONMENT, os.getenv("CORS_ORIGINS"), PUBLIC_BASE_URL)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=cors_origins,
@@ -295,7 +411,7 @@ app.add_middleware(
 )
 
 # Meilisearch Client
-MEILI_MASTER_KEY = os.getenv("MEILI_MASTER_KEY") or "boun_meili_master_key"
+MEILI_MASTER_KEY = _resolve_meili_master_key(ENVIRONMENT, os.getenv("MEILI_MASTER_KEY"))
 
 MEILI_CLIENT = meilisearch.Client(
     os.getenv("MEILI_URL", "http://localhost:7700"),
@@ -303,7 +419,6 @@ MEILI_CLIENT = meilisearch.Client(
     timeout=5,
 )
 
-PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://bountools.com").strip().rstrip("/") or "https://bountools.com"
 _MAX_WEBHOOK_BODY_BYTES = 2 * 1024 * 1024
 
 _DB_SORT_COLUMN_MAP = {
@@ -370,7 +485,11 @@ def _apply_db_search_query_filter(query: Any, q: str) -> tuple[Any, bool]:
     query = (
         query.outerjoin(models.Instructor)
         .outerjoin(models.Department)
-        .outerjoin(models.CourseCatalog, models.CourseCatalog.course_code == models.Course.course_code)
+        .outerjoin(
+            models.CourseCatalog,
+            func.upper(func.replace(models.CourseCatalog.course_code, " ", ""))
+            == func.upper(func.replace(models.Course.course_code, " ", "")),
+        )
     )
     query = query.filter(
         or_(
@@ -458,6 +577,10 @@ def _apply_db_search_sorting(query: Any, sort_by: str | None, sort_order: str, h
 
 
 def _serialize_db_search_hit(c: models.Course) -> dict:
+    ordered_slots = sorted(
+        c.slots,
+        key=lambda s: (getattr(s, "slot_order", 0) or 0, getattr(s, "id", 0) or 0),
+    )
     return {
         "id": c.id,
         "course_code": c.course_code,
@@ -477,9 +600,12 @@ def _serialize_db_search_hit(c: models.Course) -> dict:
                 "day_code": s.day_code,
                 "slot_hour": s.slot_hour,
                 "slot_title": s.slot_title,
+                "session_type": getattr(s, "session_type", None) or "class",
+                "slot_order": getattr(s, "slot_order", idx) if getattr(s, "slot_order", None) is not None else idx,
+                "room": s.room.name if s.room else None,
                 "room_name": s.room.name if s.room else None,
             }
-            for s in c.slots
+            for idx, s in enumerate(ordered_slots)
         ],
     }
 
@@ -567,6 +693,19 @@ def _is_timestamp_stale(ts_str: str | None) -> bool:
         return True
 
 
+_DEGRADED_RUN_STATUSES = frozenset({"failed", "partial", "cancelled"})
+
+
+def _parse_upstream_run_meta(raw_cursor: str | None) -> dict[str, Any] | None:
+    if not raw_cursor:
+        return None
+    try:
+        parsed = json.loads(raw_cursor)
+    except (ValueError, TypeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
 @app.get("/v1/system/status", response_model=schemas.SystemStatusResponse)
 @app.get("/v1/sync/status", response_model=schemas.SystemStatusResponse)
 @cache(expire=30)
@@ -587,16 +726,29 @@ def get_system_status(db: Session = Depends(database.get_db)):
     if not upstream_scrape_ts:
         upstream_scrape_ts = _resolve_fallback_scrape_ts(db, feed_map)
 
-    is_stale = _is_timestamp_stale(upstream_scrape_ts)
+    upstream_run = _parse_upstream_run_meta((feed_map.get("upstream_run_meta") or {}).get("last_cursor"))
+    upstream_status = str(upstream_run.get("status") or "").strip().lower() if upstream_run else ""
+    ts_stale = _is_timestamp_stale(upstream_scrape_ts)
+
+    if upstream_status in _DEGRADED_RUN_STATUSES:
+        is_stale = True
+        status = "degraded"
+    elif ts_stale:
+        is_stale = True
+        status = "stale"
+    else:
+        is_stale = False
+        status = "healthy"
+
     return {
-        "status": "healthy" if not is_stale else "stale",
+        "status": status,
         "last_scraped_at": upstream_scrape_ts,
         "last_sync_at": local_sync_ts,
         "latest_scrape_time": upstream_scrape_ts,
         "upstream_scrape_time": upstream_scrape_ts,
         "last_sync_time": local_sync_ts,
         "is_stale": is_stale,
-        "upstream_run": None,
+        "upstream_run": upstream_run,
         "feeds": feed_map,
     }
 
@@ -942,80 +1094,28 @@ def _resolve_existing_term_id(db: Session, term: str) -> str:
     return term
 
 
-def _same_session_title(title_a: str | None, title_b: str | None) -> bool:
-    a = (title_a or "").strip().lower()
-    b = (title_b or "").strip().lower()
-    if not a or not b:
-        return True
-    return a == b
-
-
-def _forward_fill_day_slots(day_code: str, slots: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    slots.sort(key=lambda s: (s["slot_hour"] if s["slot_hour"] is not None else 0, (s.get("slot_title") or "").lower()))
-    curr_room: str | None = None
-    curr_bldg: str | None = None
-    curr_hour: int | None = None
-    curr_title: str | None = None
-    expanded: list[dict[str, Any]] = []
-
-    for s in slots:
-        hr = s["slot_hour"]
-        r_name = s["room_name"]
-        s_title = s.get("slot_title")
-        is_contiguous = (
-            curr_room
-            and hr is not None
-            and curr_hour is not None
-            and hr == curr_hour + 1
-            and _same_session_title(curr_title, s_title)
-        )
-        if not _is_assigned_room(r_name) and is_contiguous:
-            r_name = curr_room
-            s["room_name"] = curr_room
-            s["building"] = curr_bldg
-        elif _is_assigned_room(r_name):
-            curr_room = r_name
-            curr_bldg = s["building"]
-            curr_title = s_title
-        elif curr_hour != hr:
-            curr_room = None
-            curr_bldg = None
-            curr_title = s_title
-        curr_hour = hr
-
-        if _is_assigned_room(r_name):
-            bldg, cmp_name = resolve_room_location(r_name, s["building"])
-            expanded.append(
-                {
-                    "day_code": day_code,
-                    "slot_hour": hr,
-                    "room_name": r_name,
-                    "building": bldg,
-                    "campus": cmp_name,
-                    "course_code": s["course_code"],
-                    "dept_kisaadi": s["dept_kisaadi"],
-                }
-            )
-    return expanded
-
-
-def _expand_contiguous_room_slots(results: list[Any]) -> list[dict[str, Any]]:
-    """Forward-fill rooms across contiguous multi-hour slots per (course_id, day_code)."""
-    course_day_slots: dict[tuple[int, str], list[dict[str, Any]]] = {}
+def _build_ghost_schedule_payload(results: list[Any]) -> list[dict[str, Any]]:
+    """Build lossless per-slot room occupancy items without fabricating rooms across hours/sessions."""
+    payload: list[dict[str, Any]] = []
     for r in results:
-        course_day_slots.setdefault((r.course_id, r.day_code), []).append(
+        if not _is_assigned_room(r.room_name):
+            continue
+        bldg, cmp_name = resolve_room_location(r.room_name, r.building)
+        payload.append(
             {
+                "day_code": r.day_code,
                 "slot_hour": r.slot_hour,
-                "slot_title": r.slot_title,
                 "room_name": r.room_name,
-                "building": r.building,
+                "building": bldg,
+                "campus": cmp_name,
                 "course_code": r.course_code,
+                "section": r.section,
                 "dept_kisaadi": r.dept_kisaadi,
+                "session_type": r.session_type or "class",
+                "slot_title": r.slot_title,
+                "slot_order": r.slot_order if r.slot_order is not None else 0,
             }
         )
-    payload: list[dict[str, Any]] = []
-    for (_, d_code), slots in course_day_slots.items():
-        payload.extend(_forward_fill_day_slots(d_code, slots))
     return payload
 
 
@@ -1047,20 +1147,24 @@ def get_ghost_schedule(
             models.CourseSlot.day_code,
             models.CourseSlot.slot_hour,
             models.CourseSlot.slot_title,
+            models.CourseSlot.session_type,
+            models.CourseSlot.slot_order,
             models.Room.name.label("room_name"),
             models.Room.building.label("building"),
             models.Course.course_code,
+            models.Course.section,
             models.Course.dept_kisaadi,
         )
         .join(models.Course)
         .outerjoin(models.Room)
         .filter(models.Course.term_id == target_term)
+        .order_by(models.CourseSlot.course_id, models.CourseSlot.slot_order, models.CourseSlot.id)
     )
     if dept:
         clean_depts = [d.strip().upper() for d in dept if d and d.strip()]
         query = query.filter(models.Course.dept_kisaadi.in_(clean_depts))
 
-    payload = _expand_contiguous_room_slots(query.all())
+    payload = _build_ghost_schedule_payload(query.all())
     return _filter_ghost_payload(payload, building, campus)
 
 # Macro Analytics Endpoints
@@ -1404,12 +1508,19 @@ def get_course_history(course_code: str, request: Request = None, db: Session = 
             "has_syllabus": bool(c.has_syllabus),
             "syllabus_url": c.syllabus_url,
             "desc_url": c.desc_url,
-            "slots": [{
-                "day": s.day_code,
-                "hour": s.slot_hour,
-                "room": s.room.name if s.room else "N/A",
-                "title": s.slot_title
-            } for s in c.slots]
+            "slots": [
+                {
+                    "day": s.day_code,
+                    "hour": s.slot_hour,
+                    "room": s.room.name if s.room else "N/A",
+                    "title": s.slot_title,
+                    "session_type": getattr(s, "session_type", None) or "class",
+                    "slot_order": getattr(s, "slot_order", idx) if getattr(s, "slot_order", None) is not None else idx,
+                }
+                for idx, s in enumerate(
+                    sorted(c.slots, key=lambda sl: (getattr(sl, "slot_order", 0) or 0, getattr(sl, "id", 0) or 0))
+                )
+            ]
         })
         
     result.sort(key=lambda x: x['section'] or '')
@@ -1466,11 +1577,19 @@ def get_course_schedule_ics_feed(course_code: str, db: Session = Depends(databas
             "section": c.section,
             "title": c.title,
             "instructor": c.instructor.full_name if c.instructor else "TBA",
-            "slots": [{
-                "day": s.day_code,
-                "hour": s.slot_hour,
-                "room": s.room.name if s.room else "N/A"
-            } for s in c.slots]
+            "slots": [
+                {
+                    "day": s.day_code,
+                    "hour": s.slot_hour,
+                    "room": s.room.name if s.room else "N/A",
+                    "title": s.slot_title,
+                    "session_type": getattr(s, "session_type", None) or "class",
+                    "slot_order": getattr(s, "slot_order", idx) if getattr(s, "slot_order", None) is not None else idx,
+                }
+                for idx, s in enumerate(
+                    sorted(c.slots, key=lambda sl: (getattr(sl, "slot_order", 0) or 0, getattr(sl, "id", 0) or 0))
+                )
+            ]
         })
     history.sort(key=lambda x: x['term_id'], reverse=True)
     ics_text = generate_course_schedule_ics(clean_code, history)
@@ -1576,17 +1695,129 @@ def get_dcat_catalog():
         headers={"Vary": "Accept"},
     )
 
+_OPTIMIZER_RATE_LIMIT = 20
+_OPTIMIZER_RATE_WINDOW_SECONDS = 60.0
+_OPTIMIZER_RATE_MAX_IPS = 10000
+_optimizer_rate_buckets: OrderedDict[str, deque[float]] = OrderedDict()
+_optimizer_rate_lock = threading.Lock()
+
+
+class _WebhookLockContentionError(RuntimeError):
+    """Raised when the PostgreSQL sync advisory lock stays busy past retry budget."""
+
+
+@contextmanager
+def _open_isolated_db_session():
+    """Open a thread-local SQLAlchemy Session, honoring test dependency overrides."""
+    override = app.dependency_overrides.get(database.get_db)
+    if override is not None:
+        gen = override()
+        session = next(gen)
+        try:
+            yield session
+        finally:
+            with suppress(Exception):
+                next(gen, None)
+            with suppress(Exception):
+                gen.close()
+        return
+
+    session = database.SessionLocal()
+    try:
+        yield session
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+
+
+def _extract_client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        first_hop = forwarded.split(",", 1)[0].strip()
+        if first_hop:
+            return first_hop
+    real_ip = request.headers.get("x-real-ip")
+    if real_ip and real_ip.strip():
+        return real_ip.strip()
+    return request.client.host if request.client else "unknown"
+
+
+def _check_memory_rate_limit(client_ip: str, now_mono: float) -> None:
+    cutoff = now_mono - _OPTIMIZER_RATE_WINDOW_SECONDS
+    with _optimizer_rate_lock:
+        bucket = _optimizer_rate_buckets.get(client_ip)
+        if bucket is None:
+            while len(_optimizer_rate_buckets) >= _OPTIMIZER_RATE_MAX_IPS:
+                _optimizer_rate_buckets.popitem(last=False)
+            bucket = deque()
+            _optimizer_rate_buckets[client_ip] = bucket
+        else:
+            _optimizer_rate_buckets.move_to_end(client_ip)
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+        if len(bucket) >= _OPTIMIZER_RATE_LIMIT:
+            raise HTTPException(
+                status_code=429,
+                detail="Rate limit exceeded for schedule optimizer",
+                headers={"Retry-After": "60"},
+            )
+        bucket.append(now_mono)
+
+
+async def _check_optimizer_rate_limit(request: Request) -> None:
+    client_ip = _extract_client_ip(request)
+    redis_client = getattr(app.state, "redis", None)
+    if redis_client is not None:
+        try:
+            key = f"rl:optimizer:{client_ip}"
+            count = await redis_client.incr(key)
+            if count == 1:
+                await redis_client.expire(key, int(_OPTIMIZER_RATE_WINDOW_SECONDS))
+            if count > _OPTIMIZER_RATE_LIMIT:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Rate limit exceeded for schedule optimizer",
+                    headers={"Retry-After": "60"},
+                )
+            return
+        except HTTPException:
+            raise
+        except Exception:
+            pass
+    _check_memory_rate_limit(client_ip, time.monotonic())
+
+
+def _fetch_optimizer_sections_isolated(
+    term_id: str,
+    course_codes: list[str],
+) -> dict[str, Any]:
+    with _open_isolated_db_session() as db:
+        return fetch_course_sections(db, term_id, course_codes)
+
+
 @app.post("/v1/optimizer/schedule", response_model=schemas.ScheduleOptimizationResponse)
-def optimize_schedule(
-    request: schemas.ScheduleOptimizationRequest,
-    db: Session = Depends(database.get_db)
+async def optimize_schedule(
+    opt_request: schemas.ScheduleOptimizationRequest,
+    request: Request,
 ):
     """
     Deterministic Constraint Satisfaction Problem (CSP) schedule solver.
-    Evaluates all section slot permutations, eliminates conflicts, and optimizes
+    Evaluates section slot permutations, eliminates conflicts, and optimizes
     for minimal gap hours, reduced campus days, and confirmed instructors.
     """
-    return solve_schedule_csp(db=db, request=request)
+    await _check_optimizer_rate_limit(request)
+    required_codes, elective_pool = prepare_requested_course_codes(opt_request)
+    if not required_codes and opt_request.num_electives_needed == 0:
+        return solve_schedule_from_sections({}, opt_request)
+
+    sections_by_course = await asyncio.to_thread(
+        _fetch_optimizer_sections_isolated,
+        opt_request.term_id,
+        required_codes + elective_pool,
+    )
+    return await asyncio.to_thread(solve_schedule_from_sections, sections_by_course, opt_request)
 
 
 _SYNC_ADVISORY_LOCK_ID = 4288192
@@ -1631,44 +1862,168 @@ async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:
     return b"".join(chunks)
 
 
-def _acquire_pg_advisory_xact_lock(db: Session) -> None:
+def _acquire_pg_advisory_xact_lock(db: Session, timeout_seconds: float = 3.0) -> None:
     bind = db.get_bind()
-    if bind is not None and bind.dialect.name == "postgresql":
-        db.execute(text("SELECT pg_advisory_xact_lock(:lock_id)"), {"lock_id": _SYNC_ADVISORY_LOCK_ID})
+    if bind is None or bind.dialect.name != "postgresql":
+        return
+    deadline = time.monotonic() + timeout_seconds
+    backoff = 0.05
+    while True:
+        acquired = bool(
+            db.execute(
+                text("SELECT pg_try_advisory_xact_lock(:lock_id)"),
+                {"lock_id": _SYNC_ADVISORY_LOCK_ID},
+            ).scalar()
+        )
+        if acquired:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise _WebhookLockContentionError("Sync advisory lock busy")
+        time.sleep(min(backoff, remaining))
+        backoff = min(backoff * 2, 0.5)
 
 
-def _apply_webhook_deltas_locked(db: Session, deltas: list[dict[str, Any]], meili_index: Any) -> list[int]:
-    _acquire_pg_advisory_xact_lock(db)
-    return apply_deltas_batch(db, deltas, meili_index, False)
+def _fetch_remote_catalog(base_url: str, headers: dict[str, str], course_code: str) -> dict[str, Any] | None:
+    norm = normalize_code(course_code) or course_code
+    url = f"{base_url}/catalog/{urllib.parse.quote(norm, safe='')}"
+    with httpx.Client(timeout=5.0, headers=headers) as client:
+        resp = client.get(url)
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        return data if isinstance(data, dict) else None
 
 
-def _record_webhook_summary_locked(db: Session, payload: dict[str, Any]) -> None:
-    _acquire_pg_advisory_xact_lock(db)
-    record_scrape_summary(db, payload, False)
+def _match_remote_course_id(items: list[dict[str, Any]], compact: str, norm_sec: str | None) -> int | None:
+    for item in items:
+        if normalize_code_compact(item.get("course_code")) != compact:
+            continue
+        if norm_sec is None or normalize_section(item.get("section")) == norm_sec:
+            return item.get("id")
+    return None
+
+
+def _fetch_remote_syllabus(
+    base_url: str,
+    headers: dict[str, str],
+    term_id: str,
+    course_code: str,
+    section: str | None,
+) -> str | None:
+    compact = normalize_code_compact(course_code) or course_code
+    norm_sec = normalize_section(section)
+    with httpx.Client(timeout=5.0, headers=headers) as client:
+        resp = client.get(
+            f"{base_url}/courses",
+            params={"term": term_id, "course_code": compact, "size": 50},
+        )
+        if resp.status_code != 200:
+            return None
+        items = (resp.json() or {}).get("items") or []
+        matched_id = _match_remote_course_id(items, compact, norm_sec)
+        if matched_id is None:
+            return None
+        content_resp = client.get(f"{base_url}/courses/{matched_id}/content")
+        if content_resp.status_code != 200:
+            return None
+        text_val = (content_resp.json() or {}).get("syllabus_text")
+        return str(text_val).strip() if text_val else None
+
+
+def _build_webhook_enrichment_fetchers() -> tuple[
+    Callable[[str], dict[str, Any] | None] | None,
+    Callable[[str, str, str | None], str | None] | None,
+]:
+    base_url = os.getenv("SCRAPER_API_URL", "").strip().rstrip("/")
+    if not base_url:
+        return None, None
+    token = (os.getenv("SCRAPER_FEED_TOKEN") or "").strip()
+    headers = {"Accept": "application/json", "User-Agent": "boun-archive-webhook/1.0"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+        headers["X-Feed-Token"] = token
+    return (
+        lambda course_code: _fetch_remote_catalog(base_url, headers, course_code),
+        lambda term_id, course_code, section: _fetch_remote_syllabus(base_url, headers, term_id, course_code, section),
+    )
+
+
+def _apply_webhook_deltas_locked(
+    deltas: list[dict[str, Any]],
+    meili_index: Any,
+    catalog_fetcher: Callable[[str], dict[str, Any] | None] | None,
+    syllabus_fetcher: Callable[[str, str, str | None], str | None] | None,
+) -> list[int]:
+    with _open_isolated_db_session() as db:
+        _acquire_pg_advisory_xact_lock(db)
+        return apply_deltas_batch(
+            db,
+            deltas,
+            meili_index=meili_index,
+            dry_run=False,
+            catalog_fetcher=catalog_fetcher,
+            syllabus_fetcher=syllabus_fetcher,
+        )
+
+
+def _record_webhook_summary_locked(payload: dict[str, Any]) -> None:
+    with _open_isolated_db_session() as db:
+        _acquire_pg_advisory_xact_lock(db)
+        record_scrape_summary(db, payload, False)
+
+
+def _verify_webhook_request(request: Request, raw_body: bytes) -> str | None:
+    signature = request.headers.get("x-boun-signature")
+    timestamp = request.headers.get("x-boun-timestamp")
+    header_event = request.headers.get("x-boun-event")
+    secret = os.getenv("WEBHOOK_SECRET")
+    if secret and secret.strip() and (not timestamp or not timestamp.strip()):
+        raise HTTPException(status_code=401, detail="Invalid webhook signature")
+    if not verify_webhook_signature(
+        raw_body,
+        signature,
+        secret,
+        timestamp=timestamp,
+        event_type=header_event,
+    ):
+        raise HTTPException(status_code=401, detail="Invalid webhook signature")
+    return header_event
+
+
+async def _ingest_webhook_deltas(deltas: list[dict[str, Any]], meili_index: Any) -> list[int]:
+    catalog_fetcher, syllabus_fetcher = _build_webhook_enrichment_fetchers()
+    try:
+        return await asyncio.to_thread(
+            _apply_webhook_deltas_locked,
+            deltas,
+            meili_index,
+            catalog_fetcher,
+            syllabus_fetcher,
+        )
+    except _WebhookLockContentionError:
+        raise HTTPException(
+            status_code=503,
+            detail="Database sync lock contended; retry shortly",
+            headers={"Retry-After": "5"},
+        )
 
 
 @app.post("/v1/webhooks/scraper")
-async def handle_scraper_webhook(
-    request: Request,
-    db: Session = Depends(database.get_db),
-):
+async def handle_scraper_webhook(request: Request):
     """
     Real-time webhook ingestion endpoint for upstream boun-scrape events.
     Receives and processes HMAC-SHA256 signed delta change events and scrape completion summaries.
     """
     raw_body = await _read_bounded_body(request, _MAX_WEBHOOK_BODY_BYTES)
-
-    signature = request.headers.get("x-boun-signature")
-    secret = os.getenv("WEBHOOK_SECRET")
-    if not verify_webhook_signature(raw_body, signature, secret):
-        raise HTTPException(status_code=401, detail="Invalid webhook signature")
+    header_event = _verify_webhook_request(request, raw_body)
 
     try:
         payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Malformed JSON payload: {e}")
 
-    event_type = request.headers.get("x-boun-event") or (payload.get("event") if isinstance(payload, dict) else "")
+    event_type = header_event or (payload.get("event") if isinstance(payload, dict) else "")
 
     meili_index = None
     with suppress(Exception):
@@ -1677,16 +2032,7 @@ async def handle_scraper_webhook(
     # 1. Delta Changes Event
     if event_type == "courses.deltas" or (isinstance(payload, dict) and "deltas" in payload):
         deltas = _parse_webhook_deltas(payload)
-        try:
-            touched_ids = await asyncio.to_thread(
-                _apply_webhook_deltas_locked,
-                db,
-                deltas,
-                meili_index,
-            )
-        except (MeilisearchError, RuntimeError) as e:
-            logger.error("Webhook delta search index sync failed: %s", e)
-            raise HTTPException(status_code=503, detail=f"Search index update failed: {e}")
+        touched_ids = await _ingest_webhook_deltas(deltas, meili_index)
         await _clear_fastapi_cache_safely()
         return {
             "status": "ok",
@@ -1698,7 +2044,14 @@ async def handle_scraper_webhook(
 
     # 2. Scrape Completion Summary Event
     if event_type == "scrape.summary" or (isinstance(payload, dict) and "run_id" in payload and "status" in payload):
-        await asyncio.to_thread(_record_webhook_summary_locked, db, payload)
+        try:
+            await asyncio.to_thread(_record_webhook_summary_locked, payload)
+        except _WebhookLockContentionError:
+            raise HTTPException(
+                status_code=503,
+                detail="Database sync lock contended; retry shortly",
+                headers={"Retry-After": "5"},
+            )
         try:
             changes_detected = int(payload.get("changes_detected") or 0)
         except (TypeError, ValueError):
@@ -1715,16 +2068,7 @@ async def handle_scraper_webhook(
 
     # 3. Direct Single Delta (fallback)
     if isinstance(payload, dict) and payload.get("change_type") and payload.get("course_code"):
-        try:
-            touched_ids = await asyncio.to_thread(
-                _apply_webhook_deltas_locked,
-                db,
-                [payload],
-                meili_index,
-            )
-        except (MeilisearchError, RuntimeError) as e:
-            logger.error("Webhook single delta search index sync failed: %s", e)
-            raise HTTPException(status_code=503, detail=f"Search index update failed: {e}")
+        touched_ids = await _ingest_webhook_deltas([payload], meili_index)
         await _clear_fastapi_cache_safely()
         return {
             "status": "ok",

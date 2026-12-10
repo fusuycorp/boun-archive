@@ -3,10 +3,12 @@ import logging
 import sys
 from typing import Any
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from . import database, models, schemas
 from .optimizer import solve_schedule_csp
+from .sync import normalize_code_compact
 
 logger = logging.getLogger("boun_mcp_server")
 
@@ -124,107 +126,144 @@ def _escape_sql_wildcards(value: str) -> str:
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+def _serialize_mcp_slots(slots: list[models.CourseSlot]) -> list[dict[str, Any]]:
+    ordered = sorted(slots, key=lambda sl: (getattr(sl, "slot_order", 0) or 0, getattr(sl, "id", 0) or 0))
+    return [
+        {
+            "day": s.day_code,
+            "hour": s.slot_hour,
+            "room": s.room_name,
+            "session_type": getattr(s, "session_type", None) or "class",
+            "slot_title": s.slot_title,
+            "slot_order": getattr(s, "slot_order", idx) if getattr(s, "slot_order", None) is not None else idx,
+        }
+        for idx, s in enumerate(ordered)
+    ]
+
+
+def _tool_search_courses(args: dict[str, Any], db: Session) -> dict[str, Any]:
+    query_str = str(args.get("query") or "").strip()
+    term = args.get("term")
+    dept = args.get("dept")
+    limit = max(1, min(int(args.get("limit", 10)), 50))
+
+    q = db.query(models.Course).options(
+        joinedload(models.Course.instructor),
+        selectinload(models.Course.slots).joinedload(models.CourseSlot.room),
+    ).join(models.Course.instructor, isouter=True)
+    if term:
+        q = q.filter(models.Course.term_id == str(term).strip())
+    if dept:
+        q = q.filter(models.Course.dept_kisaadi == str(dept).strip().upper())
+    if query_str:
+        escaped = _escape_sql_wildcards(query_str)
+        pattern = f"%{escaped}%"
+        compact_q = normalize_code_compact(query_str) or ""
+        compact_pattern = f"%{_escape_sql_wildcards(compact_q)}%"
+        q = q.filter(
+            (models.Course.course_code.ilike(pattern, escape="\\"))
+            | (func.upper(func.replace(models.Course.course_code, " ", "")).like(compact_pattern, escape="\\"))
+            | (models.Course.title.ilike(pattern, escape="\\"))
+            | (models.Instructor.full_name.ilike(pattern, escape="\\"))
+        )
+
+    courses = q.order_by(models.Course.term_id.desc(), models.Course.course_code.asc()).limit(limit).all()
+    return {
+        "count": len(courses),
+        "courses": [
+            {
+                "course_code": c.course_code,
+                "section": c.section,
+                "term": c.term_id,
+                "title": c.title,
+                "instructor": c.instructor.full_name if c.instructor else "TBA",
+                "credits": c.credits,
+                "ects": c.ects,
+                "slots": _serialize_mcp_slots(c.slots),
+            }
+            for c in courses
+        ],
+    }
+
+
+def _tool_course_history(args: dict[str, Any], db: Session) -> dict[str, Any]:
+    course_code = str(args.get("course_code") or "").strip()
+    clean_code = " ".join(course_code.split()).upper()
+    escaped_code = _escape_sql_wildcards(clean_code)
+    compact_code = normalize_code_compact(course_code) or ""
+    courses = (
+        db.query(models.Course)
+        .options(
+            joinedload(models.Course.instructor),
+            selectinload(models.Course.slots).joinedload(models.CourseSlot.room),
+        )
+        .filter(
+            (models.Course.course_code.ilike(escaped_code, escape="\\"))
+            | (func.upper(func.replace(models.Course.course_code, " ", "")) == compact_code)
+        )
+        .order_by(models.Course.term_id.desc())
+        .limit(100)
+        .all()
+    )
+    return {
+        "course_code": clean_code,
+        "total_recorded_offerings": len(courses),
+        "history": [
+            {
+                "term": c.term_id,
+                "section": c.section,
+                "title": c.title,
+                "instructor": c.instructor.full_name if c.instructor else "TBA",
+                "slots": _serialize_mcp_slots(c.slots),
+            }
+            for c in courses
+        ],
+    }
+
+
+def _tool_course_quota(args: dict[str, Any], db: Session) -> dict[str, Any]:
+    course_code = str(args.get("course_code") or "").strip()
+    term = args.get("term")
+    clean_code = " ".join(course_code.split()).upper()
+    escaped_code = _escape_sql_wildcards(clean_code)
+    compact_code = normalize_code_compact(course_code) or ""
+
+    q = db.query(models.QuotaSnapshot).filter(
+        (models.QuotaSnapshot.course_code.ilike(escaped_code, escape="\\"))
+        | (func.upper(func.replace(models.QuotaSnapshot.course_code, " ", "")) == compact_code)
+    )
+    if term:
+        q = q.filter(models.QuotaSnapshot.term_id == str(term).strip())
+    snapshots = q.order_by(models.QuotaSnapshot.captured_at.desc()).limit(50).all()
+
+    return {
+        "course_code": clean_code,
+        "snapshots": [
+            {
+                "term": s.term_id,
+                "section": s.section,
+                "department": s.department,
+                "quota": s.quota,
+                "current": s.current,
+                "available": s.available,
+                "is_consent": s.is_consent,
+                "captured_at": s.captured_at,
+            }
+            for s in snapshots
+        ],
+    }
+
+
 def execute_tool(name: str, args: dict[str, Any], db: Session) -> dict[str, Any]:
     if not isinstance(args, dict):
         raise ValueError("Tool arguments must be a JSON object")
 
     if name == "boun_search_courses":
-        query_str = str(args.get("query") or "").strip()
-        term = args.get("term")
-        dept = args.get("dept")
-        limit = max(1, min(int(args.get("limit", 10)), 50))
-
-        q = db.query(models.Course).options(
-            joinedload(models.Course.instructor),
-            selectinload(models.Course.slots).joinedload(models.CourseSlot.room)
-        ).join(models.Course.instructor, isouter=True)
-        if term:
-            q = q.filter(models.Course.term_id == str(term).strip())
-        if dept:
-            q = q.filter(models.Course.dept_kisaadi == str(dept).strip().upper())
-        if query_str:
-            escaped = _escape_sql_wildcards(query_str)
-            pattern = f"%{escaped}%"
-            q = q.filter(
-                (models.Course.course_code.ilike(pattern, escape="\\")) |
-                (models.Course.title.ilike(pattern, escape="\\")) |
-                (models.Instructor.full_name.ilike(pattern, escape="\\"))
-            )
-
-        courses = q.order_by(models.Course.term_id.desc(), models.Course.course_code.asc()).limit(limit).all()
-        return {
-            "count": len(courses),
-            "courses": [
-                {
-                    "course_code": c.course_code,
-                    "section": c.section,
-                    "term": c.term_id,
-                    "title": c.title,
-                    "instructor": c.instructor.full_name if c.instructor else "TBA",
-                    "credits": c.credits,
-                    "ects": c.ects,
-                    "slots": [{"day": s.day_code, "hour": s.slot_hour, "room": s.room_name} for s in c.slots]
-                }
-                for c in courses
-            ]
-        }
-
+        return _tool_search_courses(args, db)
     if name == "boun_get_course_history":
-        course_code = str(args.get("course_code") or "").strip()
-        clean_code = " ".join(course_code.split()).upper()
-        escaped_code = _escape_sql_wildcards(clean_code)
-        courses = db.query(models.Course).options(
-            joinedload(models.Course.instructor),
-            selectinload(models.Course.slots).joinedload(models.CourseSlot.room)
-        ).filter(
-            models.Course.course_code.ilike(escaped_code, escape="\\")
-        ).order_by(models.Course.term_id.desc()).limit(100).all()
-
-        return {
-            "course_code": clean_code,
-            "total_recorded_offerings": len(courses),
-            "history": [
-                {
-                    "term": c.term_id,
-                    "section": c.section,
-                    "title": c.title,
-                    "instructor": c.instructor.full_name if c.instructor else "TBA",
-                    "slots": [{"day": s.day_code, "hour": s.slot_hour, "room": s.room_name} for s in c.slots]
-                }
-                for c in courses
-            ]
-        }
-
+        return _tool_course_history(args, db)
     if name == "boun_get_course_quota":
-        course_code = str(args.get("course_code") or "").strip()
-        term = args.get("term")
-        clean_code = " ".join(course_code.split()).upper()
-        escaped_code = _escape_sql_wildcards(clean_code)
-
-        q = db.query(models.QuotaSnapshot).filter(
-            models.QuotaSnapshot.course_code.ilike(escaped_code, escape="\\")
-        )
-        if term:
-            q = q.filter(models.QuotaSnapshot.term_id == str(term).strip())
-        snapshots = q.order_by(models.QuotaSnapshot.captured_at.desc()).limit(50).all()
-
-        return {
-            "course_code": clean_code,
-            "snapshots": [
-                {
-                    "term": s.term_id,
-                    "section": s.section,
-                    "department": s.department,
-                    "quota": s.quota,
-                    "current": s.current,
-                    "available": s.available,
-                    "is_consent": s.is_consent,
-                    "captured_at": s.captured_at
-                }
-                for s in snapshots
-            ]
-        }
-
+        return _tool_course_quota(args, db)
     if name == "boun_optimize_schedule":
         req = schemas.ScheduleOptimizationRequest(
             term_id=args.get("term_id", ""),
@@ -235,10 +274,9 @@ def execute_tool(name: str, args: dict[str, Any], db: Session) -> dict[str, Any]
             min_hour=args.get("min_hour", 1),
             max_hour=args.get("max_hour", 14),
             max_campus_days=args.get("max_campus_days"),
-            max_results=args.get("max_results", 5)
+            max_results=args.get("max_results", 5),
         )
-        res = solve_schedule_csp(db, req)
-        return res.model_dump()
+        return solve_schedule_csp(db, req).model_dump()
 
     raise ValueError(f"Unknown tool: {name}")
 

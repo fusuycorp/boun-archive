@@ -2,11 +2,18 @@
   import { untrack } from "svelte";
   import { Sparkles, X, Plus, AlertTriangle, CheckCircle2, Clock } from "lucide-svelte";
   import { API_BASE } from "$lib/config";
-  import type {
-    ScheduleOptimizationRequest,
-    ScheduleOptimizationResponse,
-    TimetableCombination,
-    TimetableSection
+  import {
+    normalizeRoomName,
+    normalizeSessionKind,
+    SESSION_KIND_META,
+    sortSlotsCanonically
+  } from "$lib/slots";
+  import {
+    normalizeCourseCodeList,
+    type ScheduleOptimizationRequest,
+    type ScheduleOptimizationResponse,
+    type TimetableCombination,
+    type TimetableSection
   } from "$lib/types";
 
   type OptimizerState =
@@ -54,7 +61,7 @@
     if (open) {
       untrack(() => {
         if (requiredCourses.length === 0 && initialTargetCourses.length > 0) {
-          requiredCourses = initialTargetCourses.slice(0, 10);
+          requiredCourses = normalizeCourseCodeList(initialTargetCourses).slice(0, 10);
         }
       });
       if (!dialogEl.open) dialogEl.showModal();
@@ -85,10 +92,7 @@
   }
 
   function normalizeCodeList(raw: string): string[] {
-    return raw
-      .split(",")
-      .map((s) => s.trim().replace(/\s+/g, " ").toUpperCase())
-      .filter(Boolean);
+    return normalizeCourseCodeList(raw);
   }
 
   function addCourseCodes(target: "required" | "elective") {
@@ -97,14 +101,15 @@
     if (incoming.length === 0) return;
 
     if (target === "required") {
-      const merged = Array.from(new Set([...requiredCourses, ...incoming])).slice(0, 10);
+      const merged = normalizeCourseCodeList([...requiredCourses, ...incoming]).slice(0, 10);
       requiredCourses = merged;
       electiveCourses = electiveCourses.filter((c) => !merged.includes(c));
       requiredInput = "";
     } else {
-      const merged = Array.from(
-        new Set([...electiveCourses, ...incoming.filter((c) => !requiredCourses.includes(c))])
-      ).slice(0, 10);
+      const merged = normalizeCourseCodeList([
+        ...electiveCourses,
+        ...incoming.filter((c) => !requiredCourses.includes(c))
+      ]).slice(0, 10);
       electiveCourses = merged;
       if (electivesNeeded > merged.length) electivesNeeded = merged.length;
       if (electivesNeeded === 0 && merged.length > 0) electivesNeeded = 1;
@@ -122,7 +127,7 @@
   }
 
   function syncFromPlanner() {
-    requiredCourses = initialTargetCourses.slice(0, 10);
+    requiredCourses = normalizeCourseCodeList(initialTargetCourses).slice(0, 10);
     electiveCourses = electiveCourses.filter((c) => !requiredCourses.includes(c));
     optimizerState = { status: "idle" };
   }
@@ -524,8 +529,26 @@
                         {sec.course_code}.{sec.section}
                         <span class="font-sans font-normal text-[#525f7f] dark:text-slate-400"> • {sec.instructor || "TBA"}</span>
                       </div>
-                      <div class="text-[10px] text-[#525f7f] dark:text-slate-400 truncate">
-                        {sec.slots.map((s) => `${s.day_code}${s.slot_hour}`).join(" ") || "Unscheduled"}
+                      <div class="flex flex-wrap gap-1 pt-1">
+                        {#if sec.slots.length === 0}
+                          <span class="text-[10px] text-[#525f7f] dark:text-slate-400 italic">Unscheduled</span>
+                        {:else}
+                          {#each sortSlotsCanonically(sec.slots, sec.title) as s, sIdx (`${s.day_code}-${s.slot_hour}-${s.session_type ?? s.slot_title ?? ""}-${s.room_name ?? ""}-${sIdx}`)}
+                            {@const kind = normalizeSessionKind(s.session_type, s.slot_title, sec.title)}
+                            {@const meta = SESSION_KIND_META[kind]}
+                            {@const room = normalizeRoomName(s.room_name)}
+                            <span
+                              class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[9px] font-mono font-semibold {meta.badgeClass}"
+                              title="{meta.label} • {room ?? 'TBA'}"
+                            >
+                              <span>{s.day_code}{s.slot_hour}</span>
+                              {#if kind !== "class"}
+                                <span class="uppercase font-bold opacity-90">{meta.shortLabel}</span>
+                              {/if}
+                              <span class="opacity-75">{room ?? "TBA"}</span>
+                            </span>
+                          {/each}
+                        {/if}
                       </div>
                     </div>
                   {/each}

@@ -9,15 +9,16 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import re
 import urllib.parse
 from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
+from sqlalchemy import func, text
 from sqlalchemy import inspect as sa_inspect
-from sqlalchemy import text
 from sqlalchemy.orm import Session, joinedload, object_session, selectinload
 
 from . import models
@@ -26,20 +27,94 @@ logger = logging.getLogger(__name__)
 
 VALID_DAYS = {"M", "T", "W", "Th", "F", "St", "Su"}
 
+SessionType = Literal["class", "ps", "lab"]
+VALID_SESSION_TYPES: frozenset[str] = frozenset({"class", "ps", "lab"})
+_ASCII_FOLD_TABLE = str.maketrans(
+    {
+        "İ": "i",
+        "I": "i",
+        "ı": "i",
+        "Ş": "s",
+        "ş": "s",
+        "Ğ": "g",
+        "ğ": "g",
+        "Ü": "u",
+        "ü": "u",
+        "Ö": "o",
+        "ö": "o",
+        "Ç": "c",
+        "ç": "c",
+    }
+)
+_PS_LABEL_RE = re.compile(r"^(?:p\.?\s*s\.?|problem\s+session|uygulama)(?:\s*\d+)?$")
+_LAB_LABEL_RE = re.compile(r"^(?:lab(?:oratory|oratuvar)?\.?)(?:\s*\d+)?$")
+
+
+def _ascii_fold_label(value: str | None) -> str:
+    if not value:
+        return ""
+    folded = str(value).translate(_ASCII_FOLD_TABLE).casefold().replace("i\u0307", "i")
+    return " ".join(folded.split()).strip()
+
+
+def normalize_session_type(
+    raw_type: Any = None,
+    slot_title: str | None = None,
+    course_title: str | None = None,
+) -> SessionType:
+    """Classify a course slot into strict 'class' | 'ps' | 'lab' at the ingestion boundary."""
+    if isinstance(raw_type, str):
+        cand = raw_type.strip().lower()
+        if cand in VALID_SESSION_TYPES:
+            return cand  # type: ignore[return-value]
+
+    clean_slot = _ascii_fold_label(slot_title)
+    if not clean_slot:
+        return "class"
+    clean_course = _ascii_fold_label(course_title)
+    if clean_course and clean_slot == clean_course:
+        return "class"
+    if _PS_LABEL_RE.fullmatch(clean_slot):
+        return "ps"
+    if _LAB_LABEL_RE.fullmatch(clean_slot):
+        return "lab"
+    return "class"
+
 
 def clean_int(val: Any) -> int | None:
     """Cleanly parse integer values, handling None and floats."""
-    if val is None:
+    if val is None or isinstance(val, bool):
         return None
     try:
         if isinstance(val, (int, float)):
+            if not math.isfinite(float(val)):
+                return None
             return int(val)
         val_str = str(val).strip()
         if not val_str:
             return None
-        return int(float(val_str))
+        parsed = float(val_str)
+        if not math.isfinite(parsed):
+            return None
+        return int(parsed)
     except (ValueError, TypeError):
         return None
+
+
+def clean_float(val: Any) -> float | None:
+    """Cleanly parse numeric/float values (e.g., 7.5 ECTS), rejecting NaN/Inf."""
+    if val is None or isinstance(val, bool):
+        return None
+    cleaned = str(val).strip().replace(",", ".")
+    if not cleaned:
+        return None
+    try:
+        parsed = float(cleaned)
+    except (ValueError, TypeError):
+        return None
+    if not math.isfinite(parsed):
+        return None
+    return parsed
 
 
 def normalize_code(code: str | None) -> str | None:
@@ -47,6 +122,14 @@ def normalize_code(code: str | None) -> str | None:
     if not code:
         return None
     return " ".join(str(code).split()).strip().upper()
+
+
+def normalize_code_compact(code: str | None) -> str | None:
+    """Normalize course codes to compact uppercase without whitespace (e.g. 'CMPE150')."""
+    if not code:
+        return None
+    compact = re.sub(r"\s+", "", str(code)).strip().upper()
+    return compact or None
 
 
 def normalize_section(section: Any) -> str | None:
@@ -57,17 +140,52 @@ def normalize_section(section: Any) -> str | None:
     return sec_str if sec_str else None
 
 
-def verify_webhook_signature(raw_body: bytes, signature: str | None, secret: str | None) -> bool:
+_DEV_ENVIRONMENTS: frozenset[str] = frozenset({"development", "dev", "test", "testing", "local"})
+
+
+def _is_timestamp_within_window(timestamp: str, max_age_seconds: int) -> bool:
+    clean_ts = timestamp.strip()
+    if not clean_ts:
+        return False
+    try:
+        parsed = datetime.fromisoformat(clean_ts.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    age_seconds = abs((datetime.now(UTC) - parsed.astimezone(UTC)).total_seconds())
+    return age_seconds <= max_age_seconds
+
+
+def verify_webhook_signature(
+    raw_body: bytes,
+    signature: str | None,
+    secret: str | None,
+    *,
+    timestamp: str | None = None,
+    event_type: str | None = None,
+    max_age_seconds: int = 300,
+) -> bool:
     """Verify HMAC-SHA256 signature from boun-scrape WebhookDispatcher.
 
+    When `timestamp` is provided, enforces UTC replay window (`+-max_age_seconds`)
+    and verifies HMAC over `'{timestamp}.{event_type}.{raw_body}'`.
     Fails closed by default when `secret` is unset unless `ALLOW_INSECURE_WEBHOOK=1`
-    is explicitly set for local development/testing.
+    is explicitly set in a non-production environment.
     """
     if not secret or not secret.strip():
+        env = os.getenv("ENVIRONMENT", "development").strip().lower()
+        if env not in _DEV_ENVIRONMENTS:
+            return False
         return os.getenv("ALLOW_INSECURE_WEBHOOK", "").strip().lower() in ("1", "true", "yes")
     if not signature:
         return False
-    computed = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+    signed_payload = raw_body
+    if timestamp is not None:
+        if not _is_timestamp_within_window(timestamp, max_age_seconds):
+            return False
+        signed_payload = f"{timestamp}.{event_type or ''}.".encode() + raw_body
+    computed = hmac.new(secret.encode("utf-8"), signed_payload, hashlib.sha256).hexdigest()
     clean_sig = signature.removeprefix("sha256=").strip()
     return hmac.compare_digest(computed.lower(), clean_sig.lower())
 
@@ -253,11 +371,16 @@ def _normalize_day_code(day_raw: str) -> str | None:
     return cap if cap in VALID_DAYS else None
 
 
-def _parse_raw_slots(slots_payload: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Validate and normalize raw slot dicts before forward-fill."""
+def _parse_raw_slots(
+    slots_payload: list[dict[str, Any]],
+    course_title: str | None = None,
+) -> list[dict[str, Any]]:
+    """Validate and normalize raw slot dicts losslessly without room fabrication."""
     parsed_slots: list[dict[str, Any]] = []
     for s in slots_payload:
-        slot_hour = clean_int(s.get("hour") or s.get("slot_hour"))
+        if not isinstance(s, dict):
+            continue
+        slot_hour = clean_int(s.get("hour") if s.get("hour") is not None else s.get("slot_hour"))
         if slot_hour is None or slot_hour < 1 or slot_hour > 14:
             continue
         day_raw = (s.get("day") or s.get("day_code") or "").strip()
@@ -265,13 +388,25 @@ def _parse_raw_slots(slots_payload: list[dict[str, Any]]) -> list[dict[str, Any]
         if not day_code:
             continue
         room_name = (s.get("room") or s.get("room_name") or "").strip()
-        clean_room = room_name if room_name and room_name.upper() != "N/A" else None
-        parsed_slots.append({
-            "day_code": day_code,
-            "slot_hour": slot_hour,
-            "slot_title": s.get("slot_title"),
-            "room_name": clean_room,
-        })
+        clean_room = room_name if room_name and room_name.upper() not in ("N/A", "TBA", "NONE") else None
+        raw_order = clean_int(s.get("slot_order"))
+        slot_order = raw_order if raw_order is not None and raw_order >= 0 else len(parsed_slots)
+        slot_title = s.get("slot_title")
+        if slot_title is None and "title" in s:
+            slot_title = s.get("title")
+        session_type = normalize_session_type(s.get("session_type"), slot_title, course_title)
+        raw_inst = (s.get("instructor") or "").strip() or None
+        parsed_slots.append(
+            {
+                "day_code": day_code,
+                "slot_hour": slot_hour,
+                "slot_title": slot_title,
+                "session_type": session_type,
+                "slot_order": slot_order,
+                "room_name": clean_room,
+                "instructor": raw_inst,
+            }
+        )
     return parsed_slots
 
 
@@ -280,46 +415,32 @@ def _sync_course_slots(
     course_id: int,
     slots_payload: list[dict[str, Any]] | None,
     room_cache: dict[str, int],
-    dry_run: bool = False
+    dry_run: bool = False,
+    inst_cache: dict[str, int] | None = None,
+    course_title: str | None = None,
 ) -> None:
-    """Sync course slots, forward-filling rooms strictly within contiguous same-day, same-session hours."""
+    """Sync course slots losslessly, preserving upstream slot_order and exact per-slot rooms."""
     if slots_payload is None or dry_run:
         return
 
     session.query(models.CourseSlot).filter(models.CourseSlot.course_id == course_id).delete(synchronize_session="fetch")
-    parsed_slots = _parse_raw_slots(slots_payload)
+    parsed_slots = _parse_raw_slots(slots_payload, course_title=course_title)
 
-    # Forward-fill contiguous hours strictly within the same (day_code, normalized slot_title) block
-    block_groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for ps in parsed_slots:
-        title_key = (ps["slot_title"] or "").strip().lower()
-        block_groups.setdefault((ps["day_code"], title_key), []).append(ps)
-
-    for day_slots in block_groups.values():
-        day_slots.sort(key=lambda x: x["slot_hour"])
-        curr_room: str | None = None
-        curr_hour: int | None = None
-        for ps in day_slots:
-            hr = ps["slot_hour"]
-            r_name = ps["room_name"]
-            if not r_name and curr_room and curr_hour is not None and hr == curr_hour + 1:
-                ps["room_name"] = curr_room
-            elif r_name and r_name.upper() != "TBA":
-                curr_room = r_name
-            elif curr_hour != hr:
-                curr_room = None
-            curr_hour = hr
-
-            room_id = ensure_room(session, ps["room_name"], room_cache) if ps["room_name"] else None
-            session.add(
-                models.CourseSlot(
-                    course_id=course_id,
-                    day_code=ps["day_code"],
-                    slot_hour=ps["slot_hour"],
-                    slot_title=ps["slot_title"],
-                    room_id=room_id,
-                )
+        room_id = ensure_room(session, ps["room_name"], room_cache) if ps["room_name"] else None
+        slot_inst_id = ensure_instructor(session, ps["instructor"], inst_cache) if ps["instructor"] else None
+        session.add(
+            models.CourseSlot(
+                course_id=course_id,
+                day_code=ps["day_code"],
+                slot_hour=ps["slot_hour"],
+                slot_title=ps["slot_title"],
+                session_type=ps["session_type"],
+                slot_order=ps["slot_order"],
+                room_id=room_id,
+                instructor_id=slot_inst_id,
             )
+        )
 
     session.flush()
 
@@ -383,8 +504,9 @@ def _sanitize_shifted_payload(val_payload: dict[str, Any]) -> dict[str, Any]:
     rooms = [r.strip() for r in raw_exam_date.split("|") if r.strip()]
     new_slots = []
     if hours:
+        course_title = p.get("course_name") or p.get("title")
         for idx, hr in enumerate(hours):
-            room_str = rooms[idx] if idx < len(rooms) else (rooms[0] if rooms else "")
+            room_str = rooms[idx] if idx < len(rooms) else ""
             parts = room_str.split(None, 1)
             if parts and parts[0] in VALID_DAYS:
                 day_code = parts[0]
@@ -392,12 +514,16 @@ def _sanitize_shifted_payload(val_payload: dict[str, Any]) -> dict[str, Any]:
             else:
                 day_code = "M"
                 room_val = room_str
+            existing_slot = slots[idx] if idx < len(slots) and isinstance(slots[idx], dict) else {}
+            preserved_title = existing_slot.get("slot_title") or course_title
             new_slots.append({
                 "day": day_code,
                 "hour": hr,
                 "room": room_val,
-                "slot_title": p.get("course_name") or p.get("title"),
-                "instructor": reconstructed_inst
+                "slot_title": preserved_title,
+                "session_type": normalize_session_type(existing_slot.get("session_type"), preserved_title, course_title),
+                "slot_order": idx,
+                "instructor": reconstructed_inst,
             })
     p["slots"] = new_slots
     return p
@@ -409,6 +535,12 @@ _COURSE_ENRICHMENT_COLUMNS: tuple[tuple[str, str], ...] = (
     ("syllabus_hash", "VARCHAR(64)"),
     ("syllabus_text", "TEXT"),
     ("has_syllabus", "BOOLEAN DEFAULT FALSE NOT NULL"),
+)
+
+_COURSE_SLOT_TYPED_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("session_type", "VARCHAR(16) DEFAULT 'class' NOT NULL"),
+    ("slot_order", "INTEGER DEFAULT 0 NOT NULL"),
+    ("instructor_id", "INTEGER"),
 )
 
 
@@ -434,17 +566,28 @@ def _widen_pg_change_columns(engine: Any) -> None:
 
 
 def ensure_schema_columns(engine: Any) -> None:
-    """Ensure tables and additive v0.2.0 enrichment columns exist without breaking live DBs."""
-    models.Base.metadata.create_all(bind=engine)
+    """Ensure tables and additive columns exist on SQLite; never run runtime DDL on PostgreSQL."""
     is_pg = getattr(getattr(engine, "dialect", None), "name", None) == "postgresql"
-    existing_cols = {c["name"] for c in sa_inspect(engine).get_columns("courses")}
+    inspector = sa_inspect(engine)
+    if is_pg:
+        if not inspector.has_table("alembic_version"):
+            logger.warning(
+                "PostgreSQL schema missing alembic_version; skipping runtime DDL (init_all.py owns PG DDL)."
+            )
+        return
+
+    models.Base.metadata.create_all(bind=engine)
+    inspector = sa_inspect(engine)
+    existing_cols = {c["name"] for c in inspector.get_columns("courses")}
     missing = [(col, ddl) for col, ddl in _COURSE_ENRICHMENT_COLUMNS if col not in existing_cols]
-    if missing:
-        add_clause = "ADD COLUMN IF NOT EXISTS" if is_pg else "ADD COLUMN"
+    existing_slot_cols = {c["name"] for c in inspector.get_columns("course_slots")}
+    missing_slot_cols = [(col, ddl) for col, ddl in _COURSE_SLOT_TYPED_COLUMNS if col not in existing_slot_cols]
+    if missing or missing_slot_cols:
         with engine.begin() as conn:
             for col, ddl in missing:
-                conn.execute(text(f"ALTER TABLE courses {add_clause} {col} {ddl}"))
-    _widen_pg_change_columns(engine)
+                conn.execute(text(f"ALTER TABLE courses ADD COLUMN {col} {ddl}"))
+            for col, ddl in missing_slot_cols:
+                conn.execute(text(f"ALTER TABLE course_slots ADD COLUMN {col} {ddl}"))
 
 
 def _sanitize_http_url(val: Any) -> str | None:
@@ -485,12 +628,19 @@ def upsert_course_catalog(
     title = (payload.get("title") or payload.get("course_name") or "").strip() or None
     updated_at = payload.get("updated_at") or datetime.now(UTC).isoformat()
 
-    if not any((en_text, tr_text, canonical_text, en_url, tr_url, content_hash)):
+    if not any((en_text, tr_text, canonical_text, en_url, tr_url)):
         return None
     if dry_run:
         return None
 
+    compact_code = normalize_code_compact(code)
     catalog = session.query(models.CourseCatalog).filter(models.CourseCatalog.course_code == code).first()
+    if not catalog and compact_code:
+        catalog = (
+            session.query(models.CourseCatalog)
+            .filter(func.upper(func.replace(models.CourseCatalog.course_code, " ", "")) == compact_code)
+            .first()
+        )
     cat_fields = {
         "title": title[:255] if title else None,
         "en_url": en_url,
@@ -597,6 +747,41 @@ def _normalize_course_department(
     return dept.kisaadi if dept else None
 
 
+def _find_course_by_key(
+    session: Session,
+    term_id: str,
+    dept_kisaadi: str | None,
+    course_code: str,
+    section: str | None,
+    *,
+    allow_null_dept_fallback: bool = False,
+) -> models.Course | None:
+    """Look up a course by 4-tuple (term, dept, code, section), with optional NULL-dept fallback."""
+    if dept_kisaadi is not None:
+        course = (
+            session.query(models.Course)
+            .filter(
+                models.Course.term_id == term_id,
+                models.Course.dept_kisaadi == dept_kisaadi,
+                models.Course.course_code == course_code,
+                models.Course.section == section,
+            )
+            .first()
+        )
+        if course is not None or not allow_null_dept_fallback:
+            return course
+    return (
+        session.query(models.Course)
+        .filter(
+            models.Course.term_id == term_id,
+            models.Course.dept_kisaadi.is_(None),
+            models.Course.course_code == course_code,
+            models.Course.section == section,
+        )
+        .first()
+    )
+
+
 def _upsert_course(
     session: Session,
     term_id: str,
@@ -610,17 +795,21 @@ def _upsert_course(
     term_cache: set[str] | dict[str, Any] | None = None,
     dry_run: bool = False,
     catalog_seen: set[str] | None = None,
+    allow_null_dept_fallback: bool = False,
 ) -> models.Course | None:
     """Upsert course, optional syllabus metadata, catalog description, and session slots."""
     val_payload = _sanitize_shifted_payload(val_payload)
     ensure_term(session, term_id, term_cache)
     normalized_dept = _normalize_course_department(session, dept_kisaadi, dept_cache)
 
-    course = session.query(models.Course).filter(
-        models.Course.term_id == term_id,
-        models.Course.course_code == course_code,
-        models.Course.section == section,
-    ).first()
+    course = _find_course_by_key(
+        session,
+        term_id,
+        normalized_dept,
+        course_code,
+        section,
+        allow_null_dept_fallback=allow_null_dept_fallback,
+    )
 
     is_new = course is None
     raw_inst = val_payload.get("instructor")
@@ -628,8 +817,8 @@ def _upsert_course(
         "dept_kisaadi": normalized_dept,
         "title": val_payload.get("course_name") or val_payload.get("title"),
         "instructor_id": ensure_instructor(session, raw_inst, inst_cache),
-        "credits": clean_int(val_payload.get("credits")),
-        "ects": clean_int(val_payload.get("ects")),
+        "credits": clean_float(val_payload.get("credits")),
+        "ects": clean_float(val_payload.get("ects")),
         "delivery_method": val_payload.get("delivery_method"),
     }
     enrichment_fields, clear_fields = _extract_enrichment_fields(
@@ -657,7 +846,15 @@ def _upsert_course(
     else:
         slots_payload = None
     if course and course.id:
-        _sync_course_slots(session, course.id, slots_payload, room_cache, dry_run=dry_run)
+        _sync_course_slots(
+            session,
+            course.id,
+            slots_payload,
+            room_cache,
+            dry_run=dry_run,
+            inst_cache=inst_cache,
+            course_title=course.title,
+        )
 
     return course
 
@@ -754,6 +951,7 @@ def _record_course_change(
         .filter(
             models.CourseChange.change_type == raw_type,
             models.CourseChange.term_id == term_id,
+            models.CourseChange.dept_kisaadi == dept_kisaadi,
             models.CourseChange.course_code == course_code,
             models.CourseChange.section == section,
             models.CourseChange.timestamp == timestamp,
@@ -795,38 +993,48 @@ def _apply_room_only_delta(
     room_cache: dict[str, int],
     touched_course_ids: set[int] | None,
     dry_run: bool,
+    dept_kisaadi: str | None = None,
+    allow_null_dept_fallback: bool = True,
 ) -> int | None:
     """Update existing CourseSlot room assignments from a `ROOM_CHANGED` delta payload."""
-    course = session.query(models.Course).filter(
-        models.Course.term_id == term_id,
-        models.Course.course_code == course_code,
-        models.Course.section == section,
-    ).first()
+    if dept_kisaadi is not None:
+        course = _find_course_by_key(
+            session,
+            term_id,
+            dept_kisaadi,
+            course_code,
+            section,
+            allow_null_dept_fallback=allow_null_dept_fallback,
+        )
+    else:
+        course = session.query(models.Course).filter(
+            models.Course.term_id == term_id,
+            models.Course.course_code == course_code,
+            models.Course.section == section,
+        ).first()
     if not course:
         return None
     if not dry_run:
-        sorted_slots = sorted(
+        ordered_slots = sorted(
             course.slots,
             key=lambda s: (
-                _DAY_SORT_ORDER.get(s.day_code or "", 99),
-                s.day_code or "",
-                s.slot_hour or 0,
-                s.slot_title or "",
+                s.slot_order if s.slot_order is not None else 0,
+                s.id or 0,
             ),
         )
-        if len(rooms_list) != len(sorted_slots):
+        if len(rooms_list) != len(ordered_slots):
             logger.warning(
-                "Skipping positional ROOM_CHANGED for %s %s.%s: %d rooms != %d slots",
+                "Skipping legacy positional ROOM_CHANGED for %s %s.%s: %d rooms != %d slots",
                 term_id,
                 course_code,
                 section,
                 len(rooms_list),
-                len(sorted_slots),
+                len(ordered_slots),
             )
             return None
-        for slot, raw_room in zip(sorted_slots, rooms_list):
+        for slot, raw_room in zip(ordered_slots, rooms_list):
             r_name = str(raw_room or "").strip()
-            slot.room_id = ensure_room(session, r_name, room_cache) if r_name and r_name.upper() != "N/A" else None
+            slot.room_id = ensure_room(session, r_name, room_cache) if r_name and r_name.upper() not in ("N/A", "TBA", "NONE") else None
         session.flush()
     if touched_course_ids is not None:
         touched_course_ids.add(course.id)
@@ -881,19 +1089,32 @@ def _remove_course_from_delta(
     section: str | None,
     deleted_course_ids: set[int] | None,
     dry_run: bool,
+    dept_kisaadi: str | None = None,
+    allow_null_dept_fallback: bool = True,
 ) -> int | None:
     """Delete a removed course section from PostgreSQL and queue post-commit Meilisearch cleanup."""
-    course = session.query(models.Course).filter(
-        models.Course.term_id == term_id,
-        models.Course.course_code == course_code,
-        models.Course.section == section,
-    ).first()
+    if dept_kisaadi is not None:
+        course = _find_course_by_key(
+            session,
+            term_id,
+            dept_kisaadi,
+            course_code,
+            section,
+            allow_null_dept_fallback=allow_null_dept_fallback,
+        )
+    else:
+        course = session.query(models.Course).filter(
+            models.Course.term_id == term_id,
+            models.Course.course_code == course_code,
+            models.Course.section == section,
+        ).first()
     if not course or dry_run:
         return None
     course_id = course.id
     session.query(models.CourseSlot).filter(models.CourseSlot.course_id == course_id).delete(
         synchronize_session="fetch"
     )
+    session.expire(course, ["slots"])
     session.delete(course)
     session.flush()
     if deleted_course_ids is not None:
@@ -958,9 +1179,18 @@ def _handle_course_removal_delta(
     deleted_course_ids: set[int] | None,
     meili_index: Any,
     dry_run: bool,
+    dept_kisaadi: str | None = None,
+    allow_null_dept_fallback: bool = True,
 ) -> None:
     removed_id = _remove_course_from_delta(
-        session, term_id, course_code, section, deleted_course_ids, dry_run
+        session,
+        term_id,
+        course_code,
+        section,
+        deleted_course_ids,
+        dry_run,
+        dept_kisaadi=dept_kisaadi,
+        allow_null_dept_fallback=allow_null_dept_fallback,
     )
     if removed_id is None:
         return
@@ -989,6 +1219,25 @@ def _resolve_delta_caches(
     )
 
 
+def _enrich_syllabus_payload(
+    val_payload: dict[str, Any],
+    term_id: str,
+    course_code: str,
+    section: str | None,
+    syllabus_fetcher: Callable[[str, str, str | None], str | None] | None,
+) -> dict[str, Any]:
+    if syllabus_fetcher is None or (val_payload.get("syllabus_text") or "").strip():
+        return val_payload
+    try:
+        fetched_text = syllabus_fetcher(term_id, course_code, section)
+    except Exception as exc:
+        logger.warning("Syllabus fetch failed for %s %s.%s: %s", term_id, course_code, section, exc)
+        return val_payload
+    if isinstance(fetched_text, str) and fetched_text.strip():
+        return {**val_payload, "syllabus_text": fetched_text.strip()}
+    return val_payload
+
+
 def apply_delta_event(
     session: Session,
     item: dict[str, Any],
@@ -1001,6 +1250,7 @@ def apply_delta_event(
     dry_run: bool = False,
     catalog_fetcher: Callable[[str], dict[str, Any] | None] | None = None,
     deleted_course_ids: set[int] | None = None,
+    syllabus_fetcher: Callable[[str, str, str | None], str | None] | None = None,
 ) -> int | None:
     """Apply a discrete course delta event to PostgreSQL."""
     raw_change_type = item.get("change_type")
@@ -1010,8 +1260,10 @@ def apply_delta_event(
         return None
 
     section = normalize_section(item.get("section"))
+    raw_dept = item.get("department")
+    dept_omitted = not (raw_dept and str(raw_dept).strip())
     dept_kisaadi = _resolve_dept_for_course(
-        session, item.get("department"), course_code, term_id=term_id, section=section
+        session, raw_dept, course_code, term_id=term_id, section=section
     )
     timestamp = item.get("timestamp") or datetime.now(UTC).isoformat()
     inst_cache, room_cache, dept_cache, term_cache = _resolve_delta_caches(
@@ -1025,13 +1277,24 @@ def apply_delta_event(
     val_payload = _extract_delta_payload(item)
     if _is_room_only_delta(change_type, val_payload):
         return _apply_room_only_delta(
-            session, term_id, course_code, section, val_payload["rooms"], room_cache, touched_course_ids, dry_run
+            session,
+            term_id,
+            course_code,
+            section,
+            val_payload["rooms"],
+            room_cache,
+            touched_course_ids,
+            dry_run,
+            dept_kisaadi=dept_kisaadi,
+            allow_null_dept_fallback=dept_omitted,
         )
     if change_type == "description_changed":
         return _apply_description_delta(
             session, term_id, course_code, section, val_payload, catalog_fetcher, touched_course_ids, dry_run
         )
     if change_type in _UPSERT_CHANGE_TYPES:
+        if change_type == "syllabus_changed":
+            val_payload = _enrich_syllabus_payload(val_payload, term_id, course_code, section, syllabus_fetcher)
         course = _upsert_course(
             session=session,
             term_id=term_id,
@@ -1044,6 +1307,7 @@ def apply_delta_event(
             dept_cache=dept_cache,
             term_cache=term_cache,
             dry_run=dry_run,
+            allow_null_dept_fallback=dept_omitted,
         )
         if course and course.id:
             if touched_course_ids is not None:
@@ -1051,7 +1315,16 @@ def apply_delta_event(
             return course.id
     elif change_type in _REMOVE_CHANGE_TYPES:
         _handle_course_removal_delta(
-            session, term_id, course_code, section, touched_course_ids, deleted_course_ids, meili_index, dry_run
+            session,
+            term_id,
+            course_code,
+            section,
+            touched_course_ids,
+            deleted_course_ids,
+            meili_index,
+            dry_run,
+            dept_kisaadi=dept_kisaadi,
+            allow_null_dept_fallback=dept_omitted,
         )
 
     return None
@@ -1065,28 +1338,47 @@ def _load_catalog_text_map(courses: list[models.Course]) -> dict[str, str]:
         session = object_session(courses[0])
         if session is None:
             return {}
-        codes = list({c.course_code for c in courses if getattr(c, "course_code", None)})
-        if not codes:
+        compact_codes = list({
+            cc for c in courses if (cc := normalize_code_compact(getattr(c, "course_code", None)))
+        })
+        if not compact_codes:
             return {}
-        rows = session.query(models.CourseCatalog.course_code, models.CourseCatalog.canonical_text).filter(
-            models.CourseCatalog.course_code.in_(codes)
-        ).all()
-        return {code: (text_val or "")[:4000] for code, text_val in rows}
+        rows = (
+            session.query(models.CourseCatalog.course_code, models.CourseCatalog.canonical_text)
+            .filter(func.upper(func.replace(models.CourseCatalog.course_code, " ", "")).in_(compact_codes))
+            .all()
+        )
+        by_compact = {
+            cc: (text_val or "")[:4000]
+            for code, text_val in rows
+            if (cc := normalize_code_compact(code))
+        }
+        return {
+            c.course_code: by_compact[cc]
+            for c in courses
+            if getattr(c, "course_code", None) and (cc := normalize_code_compact(c.course_code)) in by_compact
+        }
     except Exception:
         return {}
 
 
 def _build_meili_document(c: models.Course, catalog_map: dict[str, str]) -> dict[str, Any]:
     """Format a Course ORM entity into a Meilisearch search document."""
+    ordered_slots = sorted(
+        c.slots,
+        key=lambda s: (getattr(s, "slot_order", 0) or 0, getattr(s, "id", 0) or 0),
+    )
     slots_data = [
         {
             "day_code": s.day_code,
             "slot_hour": s.slot_hour,
             "slot_title": s.slot_title,
+            "session_type": getattr(s, "session_type", None) or "class",
+            "slot_order": getattr(s, "slot_order", idx) if getattr(s, "slot_order", None) is not None else idx,
             "room": s.room.name if s.room else None,
             "room_name": s.room.name if s.room else None,
         }
-        for s in c.slots
+        for idx, s in enumerate(ordered_slots)
     ]
     dept_code = (
         c.dept_kisaadi.upper()
@@ -1108,7 +1400,10 @@ def _build_meili_document(c: models.Course, catalog_map: dict[str, str]) -> dict
         "delivery_method": c.delivery_method or "",
         "has_syllabus": bool(getattr(c, "has_syllabus", False)),
         "syllabus_snippet": (getattr(c, "syllabus_text", None) or "")[:2000],
-        "catalog_text": catalog_map.get(c.course_code, ""),
+        "catalog_text": (
+            catalog_map.get(c.course_code)
+            or catalog_map.get(normalize_code_compact(c.course_code) or "", "")
+        ),
         "slots": slots_data,
     }
 
@@ -1135,11 +1430,97 @@ def sync_meili_documents(
     wait_meili_tasks(meili_index, queued_tasks, timeout_in_ms=timeout_in_ms)
 
 
+_MEILI_PENDING_FEED = "meili_pending"
+
+
+def _parse_meili_pending(raw_cursor: str | None) -> tuple[set[int], set[int]]:
+    if not raw_cursor:
+        return set(), set()
+    try:
+        parsed = json.loads(raw_cursor)
+    except (ValueError, TypeError):
+        return set(), set()
+    if not isinstance(parsed, dict):
+        return set(), set()
+    upserts = {int(x) for x in parsed.get("upsert", []) if isinstance(x, int) and not isinstance(x, bool)}
+    deletes = {int(x) for x in parsed.get("delete", []) if isinstance(x, int) and not isinstance(x, bool)}
+    return upserts, deletes
+
+
+def enqueue_meili_pending(
+    session: Session,
+    upsert_ids: set[int] | list[int] | tuple[int, ...] = (),
+    delete_ids: set[int] | list[int] | tuple[int, ...] = (),
+) -> None:
+    """Persist pending Meilisearch upsert/delete course IDs durably in SyncState."""
+    up_in = {int(x) for x in upsert_ids}
+    del_in = {int(x) for x in delete_ids}
+    if not up_in and not del_in:
+        return
+    state = session.query(models.SyncState).filter(models.SyncState.feed_name == _MEILI_PENDING_FEED).first()
+    cur_up, cur_del = _parse_meili_pending(state.last_cursor if state else None)
+    merged_up = (cur_up | up_in) - del_in
+    merged_del = (cur_del | del_in) - up_in
+    payload = json.dumps({"upsert": sorted(merged_up), "delete": sorted(merged_del)})
+    if not state:
+        session.add(models.SyncState(feed_name=_MEILI_PENDING_FEED, last_cursor=payload))
+    else:
+        state.last_cursor = payload
+    session.commit()
+
+
+def _sync_course_ids_to_meili(session: Session, meili_index: Any, course_ids: set[int]) -> None:
+    if not course_ids:
+        return
+    ids = sorted(course_ids)
+    for i in range(0, len(ids), 500):
+        batch_ids = ids[i : i + 500]
+        courses = (
+            session.query(models.Course)
+            .options(
+                joinedload(models.Course.term),
+                joinedload(models.Course.department),
+                joinedload(models.Course.instructor),
+                selectinload(models.Course.slots).joinedload(models.CourseSlot.room),
+            )
+            .filter(models.Course.id.in_(batch_ids))
+            .all()
+        )
+        sync_meili_documents(meili_index, courses)
+
+
+def drain_meili_pending(session: Session, meili_index: Any, dry_run: bool = False) -> tuple[int, int]:
+    """Drain previously failed Meilisearch operations queued in SyncState('meili_pending')."""
+    if dry_run or not meili_index:
+        return 0, 0
+    state = session.query(models.SyncState).filter(models.SyncState.feed_name == _MEILI_PENDING_FEED).first()
+    upserts, deletes = _parse_meili_pending(state.last_cursor if state else None)
+    if not upserts and not deletes:
+        return 0, 0
+
+    try:
+        if deletes:
+            delete_tasks = [meili_index.delete_document(cid) for cid in sorted(deletes)]
+            wait_meili_tasks(meili_index, delete_tasks)
+        if upserts:
+            _sync_course_ids_to_meili(session, meili_index, upserts)
+    except Exception as exc:
+        logger.warning("Failed to drain meili_pending (%d upserts, %d deletes): %s", len(upserts), len(deletes), exc)
+        return 0, 0
+
+    if state is not None:
+        state.last_cursor = json.dumps({"upsert": [], "delete": []})
+        session.commit()
+    return len(upserts), len(deletes)
+
+
 def apply_deltas_batch(
     session: Session,
     deltas: list[dict[str, Any]],
-    meili_index = None,
-    dry_run: bool = False
+    meili_index=None,
+    dry_run: bool = False,
+    catalog_fetcher: Callable[[str], dict[str, Any] | None] | None = None,
+    syllabus_fetcher: Callable[[str, str, str | None], str | None] | None = None,
 ) -> list[int]:
     """Apply a batch of delta events in a single transaction with savepoint cache isolation."""
     touched_ids: set[int] = set()
@@ -1166,7 +1547,9 @@ def apply_deltas_batch(
                     touched_course_ids=touched_ids,
                     meili_index=None,
                     dry_run=dry_run,
+                    catalog_fetcher=catalog_fetcher,
                     deleted_course_ids=deleted_ids,
+                    syllabus_fetcher=syllabus_fetcher,
                 )
         except Exception as e:
             inst_cache.clear(); inst_cache.update(snap_inst)
@@ -1177,29 +1560,52 @@ def apply_deltas_batch(
 
     if not dry_run:
         session.commit()
-        if meili_index and deleted_ids:
-            delete_tasks = [meili_index.delete_document(cid) for cid in sorted(deleted_ids)]
-            wait_meili_tasks(meili_index, delete_tasks)
-        if meili_index and touched_ids:
-            updated_courses = session.query(models.Course).options(
-                joinedload(models.Course.term),
-                joinedload(models.Course.department),
-                joinedload(models.Course.instructor),
-                selectinload(models.Course.slots).joinedload(models.CourseSlot.room)
-            ).filter(models.Course.id.in_(touched_ids)).all()
-            sync_meili_documents(meili_index, updated_courses)
+        if touched_ids or deleted_ids:
+            if not meili_index:
+                enqueue_meili_pending(session, upsert_ids=touched_ids, delete_ids=deleted_ids)
+            else:
+                try:
+                    if deleted_ids:
+                        delete_tasks = [meili_index.delete_document(cid) for cid in sorted(deleted_ids)]
+                        wait_meili_tasks(meili_index, delete_tasks)
+                    if touched_ids:
+                        _sync_course_ids_to_meili(session, meili_index, touched_ids)
+                except Exception as exc:
+                    logger.warning("Meilisearch sync failed after PG commit; queuing meili_pending: %s", exc)
+                    enqueue_meili_pending(session, upsert_ids=touched_ids, delete_ids=deleted_ids)
 
     return list(touched_ids)
 
 
+def _upsert_sync_state(session: Session, feed_name: str, cursor_val: str) -> None:
+    state = session.query(models.SyncState).filter(models.SyncState.feed_name == feed_name).first()
+    if not state:
+        session.add(models.SyncState(feed_name=feed_name, last_cursor=cursor_val))
+    else:
+        state.last_cursor = cursor_val
+
+
+def build_upstream_run_meta_json(summary: dict[str, Any]) -> str:
+    """Serialize upstream run summary metadata to canonical JSON for SyncState('upstream_run_meta')."""
+    meta = {
+        "run_id": summary.get("run_id"),
+        "term": summary.get("term"),
+        "status": summary.get("status"),
+        "total_courses": clean_int(summary.get("total_courses")),
+        "completed_departments": clean_int(summary.get("completed_departments")),
+        "total_departments": clean_int(summary.get("total_departments")),
+        "changes_detected": clean_int(summary.get("changes_detected")),
+        "started_at": summary.get("started_at"),
+        "completed_at": summary.get("completed_at"),
+        "error_message": summary.get("error_message"),
+    }
+    return json.dumps(meta)
+
+
 def record_scrape_summary(session: Session, summary: dict[str, Any], dry_run: bool = False) -> None:
-    """Record an upstream scrape completion summary against the canonical upstream_run state."""
-    completed_at = summary.get("completed_at") or datetime.now(UTC).isoformat()
+    """Record an upstream scrape completion summary against upstream_run and upstream_run_meta."""
+    completed_at = summary.get("completed_at") or summary.get("started_at") or datetime.now(UTC).isoformat()
     if not dry_run:
-        state = session.query(models.SyncState).filter(models.SyncState.feed_name == "upstream_run").first()
-        if not state:
-            state = models.SyncState(feed_name="upstream_run", last_cursor=completed_at)
-            session.add(state)
-        else:
-            state.last_cursor = completed_at
+        _upsert_sync_state(session, "upstream_run", str(completed_at))
+        _upsert_sync_state(session, "upstream_run_meta", build_upstream_run_meta_json(summary))
         session.commit()

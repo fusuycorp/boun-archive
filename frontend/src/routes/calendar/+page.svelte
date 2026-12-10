@@ -5,15 +5,17 @@
   import { fetchJsonCached } from "$lib/cache";
   import { generateICS, downloadICS } from "$lib/ical";
   import { safeParsePlannerCourses, type CoursePlannerItem } from "$lib/schemas/planner";
-  import { resolveRoomLocation, isInterCampusCommute } from "$lib/campus";
+  import {
+    buildDisabledSlotKey,
+    buildScheduleMatrix,
+    commuteRiskKey,
+    computeCommuteRisks,
+    normalizeRoomName,
+    normalizeSessionKind,
+    SESSION_KIND_META,
+    sortSlotsCanonically
+  } from "$lib/slots";
   import type { Term, SearchCourseHit, TimetableSection } from "$lib/types";
-
-  type ScheduledSlotItem = CoursePlannerItem & {
-    slot_type: string;
-    room_name: string;
-    building: string;
-    campus: string;
-  };
 
   // State
   let terms = $state<Term[]>([]);
@@ -179,19 +181,6 @@
     }
   }
 
-  function normalizeSlotType(title?: string | null): string {
-    if (!title) return "Lecture";
-    const t = title.trim().toUpperCase();
-    if (t.includes("LAB")) return "Lab";
-    if (t.includes("P.S.") || t.includes("PS") || t.includes("PROBLEM")) return "P.S.";
-    if (t.includes("PRACTICE")) return "Practice";
-    if (t.includes("RECITATION")) return "Recitation";
-    if (t.includes("SEMINAR")) return "Seminar";
-    if (t.includes("STUDIO")) return "Studio";
-    if (t.includes("WORKSHOP")) return "Workshop";
-    return "Lecture";
-  }
-
   function extractInstructorLabel(raw: any): string | null {
     if (!raw) return null;
     if (typeof raw.instructor_name === "string" && raw.instructor_name.trim()) return raw.instructor_name.trim();
@@ -204,6 +193,7 @@
 
   function normalizePlannerCourse(raw: any, fallback?: any, disabledSlots?: Set<string>): CoursePlannerItem {
     const resolvedInstructor = extractInstructorLabel(raw) ?? extractInstructorLabel(fallback);
+    const resolvedTitle = raw?.title ?? fallback?.title ?? "";
     const rawSlots = Array.isArray(raw?.slots) ? raw.slots : Array.isArray(fallback?.slots) ? fallback.slots : [];
     const normalizedSlots = rawSlots
       .filter(
@@ -216,21 +206,23 @@
           s.slot_hour >= 1 &&
           s.slot_hour <= 14
       )
-      .map((s: any) => {
+      .map((s: any, idx: number) => {
         const dayCode = s.day_code.trim();
-        const roomName =
-          typeof s.room_name === "string" && s.room_name.trim()
-            ? s.room_name.trim()
-            : typeof s.room === "string" && s.room.trim()
-              ? s.room.trim()
-              : s.room && typeof s.room === "object" && typeof s.room.name === "string"
-                ? s.room.name.trim()
-                : null;
+        const roomName = normalizeRoomName(s.room_name, s.room);
+        const sessionType = normalizeSessionKind(s.session_type, s.slot_title, resolvedTitle);
+        const slotOrder = typeof s.slot_order === "number" && Number.isFinite(s.slot_order) ? s.slot_order : idx;
+        const disabledKey = buildDisabledSlotKey(
+          { day_code: dayCode, slot_hour: s.slot_hour, session_type: sessionType, slot_title: s.slot_title, room_name: roomName },
+          resolvedTitle
+        );
         return {
           ...s,
           day_code: dayCode,
           room_name: roomName,
-          disabled: disabledSlots ? disabledSlots.has(`${dayCode}_${s.slot_hour}`) : Boolean(s.disabled)
+          room: s.room && typeof s.room === "object" ? s.room : null,
+          session_type: sessionType,
+          slot_order: slotOrder,
+          disabled: disabledSlots ? disabledSlots.has(disabledKey) : Boolean(s.disabled)
         };
       });
 
@@ -239,10 +231,10 @@
       ...raw,
       course_code: raw?.course_code || fallback?.course_code || "",
       section: raw?.section ?? fallback?.section ?? "",
-      title: raw?.title ?? fallback?.title ?? "",
+      title: resolvedTitle,
       instructor_name: resolvedInstructor,
       instructor: resolvedInstructor,
-      slots: normalizedSlots
+      slots: sortSlotsCanonically(normalizedSlots, resolvedTitle)
     };
   }
 
@@ -286,7 +278,7 @@
           const disabledSlots = new Set<string>();
           for (const s of currentCourse.slots || []) {
             if (s.disabled) {
-              disabledSlots.add(`${s.day_code}_${s.slot_hour}`);
+              disabledSlots.add(buildDisabledSlotKey(s, currentCourse.title));
             }
           }
           const normalized = normalizePlannerCourse(detailed, currentCourse, disabledSlots);
@@ -383,27 +375,34 @@
   function applyOptimizedSchedule(sections: TimetableSection[]) {
     previousScheduleSnapshot = myCourses.map((c) => ({ ...c, slots: [...(c.slots || [])] }));
     undoTerm = selectedTerm;
-    const mapped: CoursePlannerItem[] = sections.map((sec) => ({
-      id: null,
-      course_code: sec.course_code,
-      title: sec.title ?? sec.course_code,
-      section: sec.section,
-      term: selectedTerm,
-      term_id: selectedTerm,
-      instructor_name: sec.instructor ?? null,
-      instructor: sec.instructor ?? null,
-      credits: sec.credits ?? undefined,
-      ects: sec.ects ?? undefined,
-      slots: (sec.slots || [])
+    const mapped: CoursePlannerItem[] = sections.map((sec) => {
+      const title = sec.title ?? sec.course_code;
+      const mappedSlots = (sec.slots || [])
         .filter((sl) => sl && sl.day_code && sl.slot_hour != null)
-        .map((sl) => ({
+        .map((sl, idx) => ({
           day_code: String(sl.day_code),
           slot_hour: Number(sl.slot_hour),
           slot_title: sl.slot_title ?? null,
-          room_name: sl.room_name ?? null,
+          session_type: normalizeSessionKind(sl.session_type, sl.slot_title, title),
+          slot_order: typeof sl.slot_order === "number" ? sl.slot_order : idx,
+          room_name: normalizeRoomName(sl.room_name, sl.room),
+          room: null,
           disabled: false
-        }))
-    }));
+        }));
+      return {
+        id: sec.id ?? null,
+        course_code: sec.course_code,
+        title,
+        section: sec.section,
+        term: selectedTerm,
+        term_id: selectedTerm,
+        instructor_name: sec.instructor ?? null,
+        instructor: sec.instructor ?? null,
+        credits: sec.credits ?? undefined,
+        ects: sec.ects ?? undefined,
+        slots: sortSlotsCanonically(mappedSlots, title)
+      };
+    });
     myCourses = mapped;
     saveCoursesForTerm(selectedTerm, mapped);
   }
@@ -439,109 +438,13 @@
     saveCoursesForTerm(selectedTerm, myCourses);
   }
 
-  // Memoized Timetable Map
-  const scheduleMatrix = $derived.by(() => {
-    const map = new Map<string, ScheduledSlotItem[]>();
-    for (const c of myCourses) {
-      if (!c || !c.slots) continue;
+  // Memoized Timetable Map (exact per-slot rooms & session kinds; zero room forward-fill)
+  const scheduleMatrix = $derived.by(() => buildScheduleMatrix(myCourses));
 
-      // Group course slots by day to forward-fill contiguous hours within same session
-      const daySlotsMap = new Map<string, typeof c.slots>();
-      for (const s of c.slots) {
-        if (!s || !s.day_code || !s.slot_hour) continue;
-        if (!daySlotsMap.has(s.day_code)) daySlotsMap.set(s.day_code, []);
-        daySlotsMap.get(s.day_code)!.push(s);
-      }
-
-      for (const [day, dSlots] of daySlotsMap.entries()) {
-        dSlots.sort((a, b) => (a.slot_hour || 0) - (b.slot_hour || 0));
-        let prevRoom = "";
-        let prevHour = -1;
-        let prevTitle = "";
-        for (const s of dSlots) {
-          if (s.disabled) continue;
-          let rName = s.room_name || (s.room ? s.room.name : "");
-          if (rName === "N/A") rName = "";
-          const hr = s.slot_hour || 0;
-          const title = s.slot_title || "";
-          if (!rName && prevRoom && hr === prevHour + 1 && (!title || !prevTitle || title === prevTitle)) {
-            rName = prevRoom;
-          } else if (rName) {
-            prevRoom = rName;
-          } else {
-            prevRoom = "";
-          }
-          prevHour = hr;
-          prevTitle = title;
-
-          const key = `${day}_${hr}`;
-          const loc = resolveRoomLocation(rName || "N/A", s.room?.building);
-          const item: ScheduledSlotItem = {
-            ...c,
-            slot_type: normalizeSlotType(s.slot_title),
-            room_name: rName || "N/A",
-            building: loc.building,
-            campus: loc.campus
-          };
-          if (!map.has(key)) {
-            map.set(key, [item]);
-          } else {
-            map.get(key)!.push(item);
-          }
-        }
-      }
-    }
-    return map;
-  });
-
-  interface CommuteRisk {
-    day: string;
-    hourFrom: number;
-    hourTo: number;
-    courseFrom: string;
-    roomFrom: string;
-    campusFrom: string;
-    courseTo: string;
-    roomTo: string;
-    campusTo: string;
-  }
-
-  const commuteRisks = $derived.by(() => {
-    const risks: CommuteRisk[] = [];
-    for (const day of days) {
-      for (let h = 1; h < 14; h++) {
-        const fromCourses = scheduleMatrix.get(`${day}_${h}`) || [];
-        const toCourses = scheduleMatrix.get(`${day}_${h + 1}`) || [];
-        for (const fromC of fromCourses) {
-          for (const toC of toCourses) {
-            if (isInterCampusCommute(fromC.campus, toC.campus)) {
-              risks.push({
-                day,
-                hourFrom: h,
-                hourTo: h + 1,
-                courseFrom: fromC.course_code,
-                roomFrom: fromC.room_name,
-                campusFrom: fromC.campus,
-                courseTo: toC.course_code,
-                roomTo: toC.room_name,
-                campusTo: toC.campus
-              });
-            }
-          }
-        }
-      }
-    }
-    return risks;
-  });
+  const commuteRisks = $derived.by(() => computeCommuteRisks(scheduleMatrix, days));
 
   function getCoursesAt(day: string, hour: number) {
     return scheduleMatrix.get(`${day}_${hour}`) || [];
-  }
-
-  function isLabOrPS(slotType?: string | null) {
-    if (!slotType) return false;
-    const type = slotType.toLowerCase();
-    return type.includes("lab") || type.includes("p.s.") || type.includes("ps") || type.includes("practice");
   }
 
   onMount(() => {
@@ -823,20 +726,20 @@
                     Hours (click to toggle):
                   </div>
                   <div class="flex flex-wrap gap-1">
-                    {#each course.slots as slot, sIdx (`${slot.day_code}-${slot.slot_hour}-${sIdx}`)}
-                      {@const isSpecial = isLabOrPS(slot.slot_title)}
+                    {#each course.slots as slot, sIdx (`${slot.day_code}-${slot.slot_hour}-${slot.session_type ?? ""}-${slot.room_name ?? ""}-${sIdx}`)}
+                      {@const slotKind = normalizeSessionKind(slot.session_type, slot.slot_title, course.title)}
+                      {@const slotMeta = SESSION_KIND_META[slotKind]}
+                      {@const slotRoom = normalizeRoomName(slot.room_name, slot.room)}
                       <button
                         type="button"
                         onclick={() => toggleSlotDisabled(course, sIdx)}
                         class="font-mono text-[9px] px-1.5 py-0.5 rounded border transition-all cursor-pointer select-none
                         {slot.disabled 
                           ? 'opacity-35 line-through bg-slate-100 border-slate-200 text-slate-400 dark:bg-slate-800/40 dark:border-slate-800 dark:text-slate-600' 
-                          : isSpecial 
-                            ? 'bg-[#c5a059]/15 border-[#c5a059]/30 text-[#9a7632] dark:bg-[#c5a059]/20 dark:border-[#c5a059]/40 dark:text-[#e5a823]' 
-                            : 'bg-[#002d72]/10 border-[#002d72]/20 text-[#002d72] dark:bg-[#8cc8ea]/15 dark:border-[#8cc8ea]/30 dark:text-[#8cc8ea]'}"
-                        title="{slot.disabled ? 'Click to re-enable slot on timetable' : `Click to hide this slot from timetable${isSpecial ? ' (e.g. alternate lab/PS section)' : ''}`}"
+                          : slotMeta.chipClass}"
+                        title="{slotMeta.label} • {slotRoom ?? 'TBA'} — {slot.disabled ? 'Click to re-enable slot on timetable' : 'Click to hide this slot from timetable'}"
                       >
-                        {slot.day_code} {slot.slot_hour} {isSpecial ? '(Lab)' : ''}
+                        {slot.day_code} {slot.slot_hour} · {slotMeta.shortLabel}
                       </button>
                     {/each}
                   </div>
@@ -874,9 +777,9 @@
               <span class="text-[9px] bg-amber-600 text-white px-1.5 py-0.2 rounded font-bold uppercase">{commuteRisks.length} {commuteRisks.length === 1 ? 'Risk' : 'Risks'}</span>
             </div>
             <div class="text-[11px] font-mono text-amber-800 dark:text-amber-300 space-y-0.5">
-              {#each commuteRisks as r (`${r.day}-${r.hourFrom}-${r.courseFrom}-${r.courseTo}`)}
+              {#each commuteRisks as r, rIdx (commuteRiskKey(r, rIdx))}
                 <div>
-                  • <strong>{r.day} Hour {r.hourFrom}→{r.hourTo}:</strong> {r.courseFrom} ({r.campusFrom} Kampüs, {r.roomFrom}) → {r.courseTo} ({r.campusTo} Kampüs, {r.roomTo}) in 10 minutes.
+                  • <strong>{r.day} Hour {r.hourFrom}→{r.hourTo}:</strong> {r.courseFrom}{r.sectionFrom ? `.${r.sectionFrom}` : ""} [{SESSION_KIND_META[r.kindFrom].label}] ({r.campusFrom} Kampüs, {r.roomFrom}) → {r.courseTo}{r.sectionTo ? `.${r.sectionTo}` : ""} [{SESSION_KIND_META[r.kindTo].label}] ({r.campusTo} Kampüs, {r.roomTo}) in 10 minutes.
                 </div>
               {/each}
             </div>
@@ -902,31 +805,32 @@
                   {@const slotCourses = getCoursesAt(day, hour)}
                   <td class="p-1 h-20 sm:h-24 align-top relative">
                     <div class="flex flex-col gap-1 h-full">
-                      {#each slotCourses as course, idx (`${course.id ?? ""}-${course.course_code}-${course.section || "01"}-${idx}`)}
-                        {@const isSpecial = isLabOrPS(course.slot_type)}
+                      {#each slotCourses as entry, idx (`${entry.course.id ?? ""}-${entry.course.course_code}-${entry.course.section || "01"}-${entry.session_kind}-${entry.room_name ?? "TBA"}-${idx}`)}
+                        {@const kindMeta = SESSION_KIND_META[entry.session_kind]}
                         <div 
                           class="p-1.5 rounded-lg border text-[9px] sm:text-[10px] leading-tight flex-1 flex flex-col justify-center
                           {slotCourses.length > 1 
                             ? 'bg-rose-500/10 border-rose-500/30 text-rose-950 dark:bg-rose-500/20 dark:border-rose-500/40 dark:text-rose-200' 
-                            : isSpecial 
-                              ? 'bg-[#c5a059]/15 border-[#c5a059]/30 text-[#9a7632] dark:bg-[#c5a059]/20 dark:border-[#c5a059]/40 dark:text-[#e5a823]' 
-                              : 'bg-[#002d72]/10 border-[#002d72]/20 text-[#002d72] dark:bg-[#8cc8ea]/15 dark:border-[#8cc8ea]/30 dark:text-[#8cc8ea]'}"
+                            : kindMeta.cellClass}"
                         >
                           <div class="flex justify-between items-start">
-                            <div class="font-mono font-bold truncate">{course.course_code}</div>
-                            <div class="font-mono text-[8px] opacity-60">S{course.section}</div>
+                            <div class="font-mono font-bold truncate">{entry.course.course_code}</div>
+                            <div class="font-mono text-[8px] opacity-60">S{entry.course.section}</div>
                           </div>
-                          <!-- Display room name and campus directly inside slot -->
-                          <div class="font-mono text-[8px] opacity-75 mt-0.5 truncate flex items-center space-x-0.5">
+                          <!-- Display exact per-slot room and campus -->
+                          <div
+                            class="font-mono text-[8px] opacity-80 mt-0.5 truncate flex items-center space-x-0.5"
+                            title={entry.room_name ? `${entry.room_name}${entry.campus && entry.campus !== 'Other' ? ` (${entry.campus})` : ''}` : "TBA (Room Unassigned)"}
+                          >
                             <MapPin size={8} class="shrink-0" />
-                            {#if !course.room_name || course.room_name === 'N/A' || course.room_name === 'TBA'}
+                            {#if !entry.room_name}
                               <span class="text-amber-700 dark:text-amber-400 font-medium italic">TBA</span>
                             {:else}
-                              <span>{course.room_name}{course.campus && course.campus !== 'Other' ? ` (${course.campus})` : ''}</span>
+                              <span class="truncate">{entry.room_name}{entry.campus && entry.campus !== 'Other' ? ` (${entry.campus})` : ''}</span>
                             {/if}
                           </div>
-                          <div class="flex justify-between items-center mt-0.5 border-t border-black/5 dark:border-white/5 pt-0.5 font-mono text-[7px] sm:text-[8px] uppercase">
-                            <span class="opacity-75">{course.slot_type || 'Lecture'}</span>
+                          <div class="flex justify-between items-center mt-0.5 border-t border-black/5 dark:border-white/5 pt-0.5 font-mono text-[7px] sm:text-[8px] uppercase font-bold">
+                            <span class="opacity-85">{kindMeta.label}</span>
                             {#if slotCourses.length > 1}
                               <AlertTriangle size={8} class="text-rose-600" />
                             {/if}

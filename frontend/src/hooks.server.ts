@@ -1,15 +1,18 @@
 import type { HandleFetch } from "@sveltejs/kit";
-import { env } from "$env/dynamic/private";
+import { env as privateEnv } from "$env/dynamic/private";
+import { env as publicEnv } from "$env/dynamic/public";
+import { rewriteSsrApiUrl } from "./lib/config";
 
 export const handleFetch: HandleFetch = async ({ event, request, fetch }) => {
-  const reqUrl = new URL(request.url);
-  if (
-    reqUrl.origin === event.url.origin &&
-    (reqUrl.pathname === "/api" || reqUrl.pathname.startsWith("/api/"))
-  ) {
-    const internalBase = (env.INTERNAL_API_URL || "http://backend:8000").replace(/\/+$/, "");
-    const suffix = reqUrl.pathname.slice(4) || "/";
-    const rewrittenUrl = `${internalBase}${suffix}${reqUrl.search}`;
+  const rewrittenUrl = rewriteSsrApiUrl({
+    requestUrl: request.url,
+    eventOrigin: event.url.origin,
+    internalApiUrl: privateEnv.INTERNAL_API_URL,
+    publicApiUrl: publicEnv.PUBLIC_API_URL,
+    publicBaseUrl: publicEnv.PUBLIC_BASE_URL
+  });
+
+  if (rewrittenUrl) {
     request = new Request(rewrittenUrl, request);
   }
 

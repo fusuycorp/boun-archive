@@ -252,3 +252,70 @@ def test_search_exception_meili_falls_back_to_db(client: TestClient):
         data = response.json()
         assert len(data["hits"]) == 1
         mock_db_search.assert_called_once()
+
+
+def test_compact_catalog_join_in_db_search_and_meili_chunks(client: TestClient):
+    """Catalog rows keyed as 'CMPE150' attach to 'CMPE 150' in both DB search and Meili doc build."""
+    from unittest.mock import MagicMock
+
+    from app import models
+    from app.sync import _build_meili_document, _load_catalog_text_map
+
+    from scripts.sync_meilisearch import _push_course_chunks
+    from tests.conftest import TestingSessionLocal
+
+    with TestingSessionLocal() as db:
+        db.merge(
+            models.CourseCatalog(
+                course_code="CMPE150",
+                canonical_text="UniqueCatalogTokenForCompactJoin",
+            )
+        )
+        db.commit()
+        course = db.query(models.Course).filter(models.Course.course_code == "CMPE 150").first()
+        cat_map = _load_catalog_text_map([course])
+        assert cat_map.get("CMPE 150") == "UniqueCatalogTokenForCompactJoin"
+        doc = _build_meili_document(course, cat_map)
+        assert doc["catalog_text"] == "UniqueCatalogTokenForCompactJoin"
+
+        fake_index = MagicMock()
+        _push_course_chunks(MagicMock(), fake_index, db)
+        pushed_docs = fake_index.add_documents.call_args[0][0]
+        cmpe_doc = next(d for d in pushed_docs if d["course_code"] == "CMPE 150")
+        assert cmpe_doc["catalog_text"] == "UniqueCatalogTokenForCompactJoin"
+
+    # DB search matches UniqueCatalogTokenForCompactJoin via compact CourseCatalog join
+    from unittest.mock import patch
+
+    import app.main as main_module
+
+    failing_index = MagicMock()
+    failing_index.search.side_effect = RuntimeError("force db fallback")
+    with patch.object(main_module.MEILI_CLIENT, "index", return_value=failing_index):
+        res = client.get("/v1/search?q=UniqueCatalogTokenForCompactJoin")
+        assert res.status_code == 200
+        hits = res.json()["hits"]
+        assert any(h["course_code"] == "CMPE 150" for h in hits)
+
+
+def test_meili_boot_lock_skips_when_held_and_handles_outage(monkeypatch):
+    from unittest.mock import MagicMock
+
+    import app.main as main_module
+
+    # When another worker holds the boot lock, Meilisearch configuration is skipped
+    meili_spy = MagicMock()
+    monkeypatch.setattr(main_module, "MEILI_CLIENT", meili_spy)
+    monkeypatch.setattr(main_module, "_acquire_meili_boot_lock", lambda: (None, False))
+    main_module._init_meilisearch_on_boot()
+    meili_spy.create_index.assert_not_called()
+
+    # When lock is acquired and Meilisearch raises, startup does not crash and releases lock
+    released = []
+    fake_conn = object()
+    monkeypatch.setattr(main_module, "_acquire_meili_boot_lock", lambda: (fake_conn, True))
+    monkeypatch.setattr(main_module, "_release_meili_boot_lock", lambda conn: released.append(conn))
+    meili_spy.create_index.side_effect = RuntimeError("Meili offline")
+    meili_spy.index.side_effect = RuntimeError("Meili offline")
+    main_module._init_meilisearch_on_boot()
+    assert released == [fake_conn]

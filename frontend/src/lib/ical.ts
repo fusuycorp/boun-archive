@@ -1,5 +1,11 @@
 import type { CoursePlannerItem } from "./schemas/planner";
 import type { CourseHistoryItem, Course } from "./types";
+import {
+  normalizeRoomName,
+  normalizeSessionKind,
+  SESSION_KIND_META,
+  type SessionKind
+} from "./slots";
 
 const DAY_ICAL_MAP: Record<string, string> = {
   M: "MO",
@@ -29,6 +35,9 @@ export interface GenericScheduleSlot {
   room_name?: string | null;
   room?: string | null;
   slot_title?: string | null;
+  title?: string | null;
+  session_type?: SessionKind | null;
+  kind?: SessionKind | null;
 }
 
 export interface GenericCourseSchedule {
@@ -79,16 +88,7 @@ function extractInstructorName(rawCourse: Record<string, any>): string {
 }
 
 function extractRoomName(slot: Record<string, any>): string {
-  if (typeof slot.room_name === "string" && slot.room_name.trim()) {
-    return slot.room_name.trim();
-  }
-  if (typeof slot.room === "string" && slot.room.trim()) {
-    return slot.room.trim();
-  }
-  if (slot.room && typeof slot.room === "object" && typeof slot.room.name === "string" && slot.room.name.trim()) {
-    return slot.room.name.trim();
-  }
-  return "TBA";
+  return normalizeRoomName(slot.room_name, slot.room) ?? "TBA";
 }
 
 // Exact official semester start ("Classes begin") and end ("Classes end" / "Last day of classes")
@@ -220,14 +220,25 @@ export function generateICS(
       const startHour = 8 + slotHour;
       const endHour = 9 + slotHour;
 
+      const kind = normalizeSessionKind(
+        slot.session_type ?? slot.kind,
+        slot.slot_title ?? slot.title,
+        rawCourse.title
+      );
+      const kindMeta = SESSION_KIND_META[kind];
+
       const dtStart = `${dateStr}T${startHour.toString().padStart(2, "0")}0000`;
       const dtEnd = `${dateStr}T${endHour.toString().padStart(2, "0")}0000`;
-      const uid = `${sanitizeIcalUid(`${code}${sec}-${dayCode}-${slotHour}-${slotIdx}`)}@bountools.com`;
+      const termPart = courseTerm ? `${String(courseTerm)}-` : "";
+      const uid = `${sanitizeIcalUid(`${termPart}${code}${sec}-${kind}-${dayCode}-${slotHour}-${slotIdx}`)}@bountools.com`;
 
       const location = extractRoomName(slot);
-      const summaryEscaped = escapeIcalText(`${code}${sec} - ${title}`);
+      const summaryRaw = kindMeta.icalTag
+        ? `${code}${sec} ${kindMeta.icalTag} - ${title}`
+        : `${code}${sec} - ${title}`;
+      const summaryEscaped = escapeIcalText(summaryRaw);
       const locationEscaped = escapeIcalText(location);
-      const description = `Course: ${escapeIcalText(code + sec)}\\nTitle: ${escapeIcalText(title)}\\nInstructor: ${escapeIcalText(instructor)}\\nRoom: ${locationEscaped}`;
+      const description = `Course: ${escapeIcalText(code + sec)}\\nSession: ${escapeIcalText(kindMeta.label)}\\nTitle: ${escapeIcalText(title)}\\nInstructor: ${escapeIcalText(instructor)}\\nRoom: ${locationEscaped}`;
 
       events.push([
         "BEGIN:VEVENT",
