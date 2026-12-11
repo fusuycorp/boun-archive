@@ -3,12 +3,12 @@ import logging
 import sys
 from typing import Any
 
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from . import database, models, schemas
 from .optimizer import solve_schedule_csp
-from .sync import normalize_code_compact
+from .sync import fold_turkish_ascii, normalize_code_compact, search_instructors_folded
 
 logger = logging.getLogger("boun_mcp_server")
 
@@ -30,6 +30,10 @@ TOOLS_DEFINITIONS = [
                 "dept": {
                     "type": "string",
                     "description": "Optional department code (e.g. CMPE, MATH, ECON)"
+                },
+                "instructor": {
+                    "type": "string",
+                    "description": "Optional instructor name filter (diacritic-insensitive, or 'TBA')"
                 },
                 "limit": {
                     "type": "integer",
@@ -145,38 +149,65 @@ def _tool_search_courses(args: dict[str, Any], db: Session) -> dict[str, Any]:
     query_str = str(args.get("query") or "").strip()
     term = args.get("term")
     dept = args.get("dept")
+    instructor = str(args.get("instructor") or "").strip()
     limit = max(1, min(int(args.get("limit", 10)), 50))
 
-    q = db.query(models.Course).options(
-        joinedload(models.Course.instructor),
-        selectinload(models.Course.slots).joinedload(models.CourseSlot.room),
-    ).join(models.Course.instructor, isouter=True)
+    q = (
+        db.query(models.Course)
+        .options(
+            joinedload(models.Course.instructor),
+            selectinload(models.Course.slots).joinedload(models.CourseSlot.room),
+        )
+        .join(models.Course.instructor, isouter=True)
+        .join(models.Course.department, isouter=True)
+    )
     if term:
         q = q.filter(models.Course.term_id == str(term).strip())
     if dept:
         q = q.filter(models.Course.dept_kisaadi == str(dept).strip().upper())
+    if instructor:
+        target_fold = fold_turkish_ascii(instructor)
+        if target_fold == "tba":
+            q = q.filter(models.Course.instructor_id.is_(None))
+        else:
+            exact_ids = [
+                inst_id
+                for inst_id, full_name in db.query(models.Instructor.id, models.Instructor.full_name).all()
+                if full_name and fold_turkish_ascii(full_name) == target_fold
+            ]
+            q = q.filter(models.Course.instructor_id.in_(exact_ids) if exact_ids else models.Course.instructor_id == -1)
     if query_str:
         escaped = _escape_sql_wildcards(query_str)
         pattern = f"%{escaped}%"
         compact_q = normalize_code_compact(query_str) or ""
         compact_pattern = f"%{_escape_sql_wildcards(compact_q)}%"
-        q = q.filter(
-            (models.Course.course_code.ilike(pattern, escape="\\"))
-            | (func.upper(func.replace(models.Course.course_code, " ", "")).like(compact_pattern, escape="\\"))
-            | (models.Course.title.ilike(pattern, escape="\\"))
-            | (models.Instructor.full_name.ilike(pattern, escape="\\"))
-        )
+        predicates: list[Any] = [
+            models.Course.course_code.ilike(pattern, escape="\\"),
+            func.upper(func.replace(models.Course.course_code, " ", "")).like(compact_pattern, escape="\\"),
+            models.Course.title.ilike(pattern, escape="\\"),
+            models.Course.dept_kisaadi.ilike(pattern, escape="\\"),
+            models.Department.bolum.ilike(pattern, escape="\\"),
+            models.Instructor.full_name.ilike(pattern, escape="\\"),
+        ]
+        matched_inst_ids = [
+            inst_id for inst_id, _ in search_instructors_folded(db, query_str, word_prefix=True, max_results=200)
+        ]
+        if matched_inst_ids:
+            predicates.append(models.Course.instructor_id.in_(matched_inst_ids))
+        q = q.filter(or_(*predicates))
 
     courses = q.order_by(models.Course.term_id.desc(), models.Course.course_code.asc()).limit(limit).all()
     return {
         "count": len(courses),
         "courses": [
             {
+                "id": c.id,
                 "course_code": c.course_code,
                 "section": c.section,
                 "term": c.term_id,
                 "title": c.title,
                 "instructor": c.instructor.full_name if c.instructor else "TBA",
+                "instructor_id": c.instructor_id,
                 "credits": c.credits,
                 "ects": c.ects,
                 "slots": _serialize_mcp_slots(c.slots),

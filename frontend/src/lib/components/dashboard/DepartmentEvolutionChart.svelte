@@ -15,6 +15,7 @@
   } from "chart.js";
   import { Line } from "svelte-chartjs";
   import { Plus, RotateCcw, Search, X } from "lucide-svelte";
+  import { compareLocaleTr, compileFoldedQuery, matchesFoldedFields } from "$lib/utils";
   import type { DepartmentEvolution } from "$lib/types";
 
   Chart.register(
@@ -110,7 +111,7 @@
         for (const y of years) total += series[y] ?? 0;
         return { code, total };
       })
-      .sort((a, b) => b.total - a.total || a.code.localeCompare(b.code));
+      .sort((a, b) => b.total - a.total || compareLocaleTr(a.code, b.code));
   });
 
   const topFiveCodes = $derived(rankedDepartments.slice(0, 5).map((d) => d.code));
@@ -121,11 +122,12 @@
     return customSelection.filter((code) => valid.has(code));
   });
 
+  const compiledSearchQuery = $derived(compileFoldedQuery(searchQuery));
+
   const filteredCandidates = $derived.by(() => {
-    const q = searchQuery.trim().toLowerCase();
     const selected = new Set(activeDepts);
     return rankedDepartments
-      .filter((d) => !selected.has(d.code) && (q === "" || d.code.toLowerCase().includes(q)))
+      .filter((d) => !selected.has(d.code) && matchesFoldedFields([d.code], compiledSearchQuery))
       .slice(0, 40);
   });
 

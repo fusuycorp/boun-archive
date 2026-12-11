@@ -27,3 +27,4 @@
 <!-- Deliberate gaps: - accepted <what> <- <why> -> <trigger> -->
 
 - static OFFICIAL_TERM_BOUNDS table <- exact dates end at 2026-2027-3 -> update annually from academiccalendar.bogazici.edu.tr or scrape into terms table before Fall 2027
+- in-memory instructor fold scan <- <=20k instructors (~2.6k today) -> add indexed search_name column if instructors > 20k

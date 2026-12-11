@@ -953,3 +953,108 @@ def test_wait_for_services_fail_fast_db_and_nonfatal_meili(monkeypatch):
     with pytest.raises(RuntimeError, match="MEILI_MASTER_KEY"):
         wait_for_services.wait_for_meilisearch(timeout=0, required=True)
 
+
+def test_turkish_search_folding_tba_parity_and_meili_resilience(monkeypatch):
+    import app.main as main_mod
+    from app.mcp_server import _tool_search_courses
+    from app.sync import fold_turkish_ascii
+    from fastapi_cache import FastAPICache
+    from fastapi_cache.backends.inmemory import InMemoryBackend
+    from sqlalchemy.exc import OperationalError
+
+    # Folding parity: Turkish specials, NFKD compatibility, combining marks, ZWSP, German ß
+    assert fold_turkish_ascii("NAZIM ZİYA PERDAHÇI") == "nazim ziya perdahci"
+    assert fold_turkish_ascii("Nazım Ziya Perdahçı") == "nazim ziya perdahci"
+    assert fold_turkish_ascii("\u0301 CMPE\u200b150 Lab² Weiß x\u1ab0y") == "cmpe150 lab2 weiss xy"
+
+    # Meilisearch filter whitespace & TBA canonicalization
+    assert main_mod._build_meili_filter(None, None, "   ", None) is None
+    assert main_mod._build_meili_filter(None, None, "  TBA  ", None) == "instructor = 'TBA'"
+    assert main_mod._build_meili_filter(None, None, "tba", None) == "instructor = 'TBA'"
+
+    eng = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(eng)
+    db = sessionmaker(bind=eng)()
+    try:
+        db.add_all([
+            models.Term(id="2025-2026-1", academic_year="2025-2026", semester_num=1),
+            models.Department(kisaadi="MIS", bolum="Management Information Systems"),
+            models.Department(kisaadi="CMPE", bolum="Computer Engineering"),
+            models.Instructor(id=1, full_name="NAZIM ZİYA PERDAHÇI"),
+            models.Instructor(id=2, full_name="Artun Sofuoğlu"),
+            models.Instructor(id=3, full_name="MELISSA HOŞBOYAR"),
+            models.Instructor(id=4, full_name="MELİSSA HOSBOYAR"),
+            models.Course(
+                id=1, term_id="2025-2026-1", dept_kisaadi="MIS", course_code="MIS 101",
+                section="01", title="Intro MIS", instructor_id=1, credits=3, ects=6,
+            ),
+            models.Course(
+                id=2, term_id="2025-2026-1", dept_kisaadi="CMPE", course_code="CMPE 300",
+                section="01", title="TBA Lab", instructor_id=None, credits=3, ects=6,
+            ),
+            models.Course(
+                id=3, term_id="2025-2026-1", dept_kisaadi="CMPE", course_code="CMPE 150",
+                section="01", title="Mechanics", instructor_id=2, credits=3, ects=6,
+            ),
+        ])
+        db.commit()
+
+        # PG fallback TBA + ASCII instructor + folded q search + word-prefix no false positive
+        assert main_mod._search_courses_from_db(db, "", None, None, "TBA", None, "asc", 20, 0)["totalHits"] == 1
+        assert main_mod._search_courses_from_db(db, "", None, None, "Nazim Ziya Perdahci", None, "asc", 20, 0)["totalHits"] == 1
+        assert main_mod._search_courses_from_db(db, "perdahci", None, None, None, None, "asc", 20, 0)["totalHits"] == 1
+
+        # MCP search: Turkish folded instructor, department name, TBA filter, word-prefix guard, instructor_id present
+        mcp_perdahci = _tool_search_courses({"query": "perdahci"}, db)
+        assert mcp_perdahci["count"] == 1 and mcp_perdahci["courses"][0]["instructor_id"] == 1
+        assert _tool_search_courses({"query": "art of"}, db)["count"] == 0
+        assert _tool_search_courses({"query": "Computer Engineering"}, db)["count"] == 2
+        assert _tool_search_courses({"query": "", "instructor": "TBA"}, db)["count"] == 1
+
+        # FastAPI endpoints: /v1/instructors, no-store cache non-poisoning, and PG-down resilience
+        FastAPICache.init(
+            InMemoryBackend(),
+            prefix="search-hygiene-test",
+            coder=main_mod.ResponseAwareJsonCoder,
+            key_builder=main_mod.custom_key_builder,
+        )
+        app.dependency_overrides[get_db] = lambda: db
+        client = TestClient(app, raise_server_exceptions=False)
+
+        inst_res = client.get("/v1/instructors", params={"q": "perdahci"})
+        assert inst_res.status_code == 200
+        assert [row["id"] for row in inst_res.json()] == [1]
+
+        # Empty Meilisearch startup fallback must NOT poison Redis cache after recovery
+        class FlakyIndex:
+            empty = True
+            calls = 0
+
+            def search(self, q, opts):
+                self.calls += 1
+                if self.empty:
+                    return {"hits": [], "totalHits": 0, "estimatedTotalHits": 0}
+                return {"hits": [{"id": 1, "course_code": "MIS 101"}], "totalHits": 1, "estimatedTotalHits": 1}
+
+            def get_stats(self):
+                return {"numberOfDocuments": 0 if self.empty else 1}
+
+        flaky = FlakyIndex()
+        monkeypatch.setattr(main_mod, "MEILI_CLIENT", MagicMock(index=MagicMock(return_value=flaky)))
+        r1 = client.get("/v1/search?q=MIS")
+        assert r1.status_code == 200 and r1.headers.get("cache-control") == "no-store"
+        flaky.empty = False
+        r2 = client.get("/v1/search?q=MIS")
+        assert r2.status_code == 200 and flaky.calls == 2
+
+        # PG OperationalError during instructor lookup must degrade gracefully (HTTP 200), never 500
+        broken_db = MagicMock()
+        broken_db.query.side_effect = OperationalError("SELECT", {}, Exception("PG down"))
+        app.dependency_overrides[get_db] = lambda: broken_db
+        r_pg_down = client.get("/v1/search?instructor=Albert%20Long")
+        assert r_pg_down.status_code == 200
+    finally:
+        app.dependency_overrides.clear()
+        db.close()
+        eng.dispose()
+

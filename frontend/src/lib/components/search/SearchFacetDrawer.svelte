@@ -1,5 +1,6 @@
 <script lang="ts">
   import { Search, Check } from "lucide-svelte";
+  import { compareLocaleTr, compileFoldedQuery, matchesFoldedFields } from "$lib/utils";
   import type { FacetDistribution } from "$lib/types";
 
   interface Props {
@@ -40,10 +41,11 @@
       : (currentFacets?.dept_code || {})
   );
 
+  let sortedDepts = $derived(Object.keys(availableDeptsMap).sort(compareLocaleTr));
+  let compiledDeptQuery = $derived(compileFoldedQuery(deptSearch));
+
   let filteredDepts = $derived(
-    Object.keys(availableDeptsMap)
-      .sort()
-      .filter(d => d.toLowerCase().includes(deptSearch.toLowerCase()))
+    sortedDepts.filter((d) => matchesFoldedFields([d], compiledDeptQuery))
   );
 </script>
 

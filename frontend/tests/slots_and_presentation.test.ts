@@ -24,7 +24,13 @@ import {
   type Term
 } from "../src/lib/types";
 import {
+  compareLocaleTr,
+  compareSortValues,
+  compileFoldedQuery,
+  foldAscii,
   formatUtcTimestamp,
+  matchesFoldedFields,
+  matchesFoldedQuery,
   matchRequestedTerm,
   sanitizeObikasUrl,
   selectDefaultTerm
@@ -655,5 +661,42 @@ describe("Default Term Rollover, OBIKAS URL Sanitization & Timestamp Formatting"
     expect(formatUtcTimestamp("2026-12-10 09:05:12")).toBe("Dec 10, 2026, 09:05 UTC");
     expect(formatUtcTimestamp("unparseable-raw")).toBe("unparseable-raw");
     expect(formatUtcTimestamp(null)).toBe("");
+  });
+});
+
+describe("Turkish/ASCII Search Folding, Token Matching & Strict Table Sorting", () => {
+  it("aligns foldAscii with backend NFKD, combining marks, German ß, ZWSP, and trim-after-strip rules", () => {
+    expect(foldAscii("NAZIM ZİYA PERDAHÇI")).toBe("nazim ziya perdahci");
+    expect(foldAscii("Nazım Ziya Perdahçı")).toBe("nazim ziya perdahci");
+    expect(foldAscii("Lab²")).toBe("lab2");
+    expect(foldAscii("Weiß")).toBe("weiss");
+    expect(foldAscii("\u0301 hello")).toBe("hello");
+    expect(foldAscii("x\u1ab0y")).toBe("xy");
+    expect(foldAscii("CMPE\u200B150\uFEFF")).toBe("cmpe150");
+  });
+
+  it("matches multi-token Turkish/ASCII queries while rejecting single-char floor false positives and nullish coercion", () => {
+    expect(matchesFoldedQuery("BİM 2LAB Bilgi İşlem Merkezi", "bilgi islem")).toBe(true);
+    expect(matchesFoldedQuery("MSG TURİZM VE OTEL İŞLETMECİLİĞİ PROGRAMI", "turizm isletme")).toBe(true);
+    expect(matchesFoldedQuery("KB 210 Kare Blok", "KB 1")).toBe(false);
+    expect(matchesFoldedQuery("KB 101 Kare Blok", "KB 1")).toBe(true);
+    expect(matchesFoldedQuery("NH 301 New Hall", "NH 1")).toBe(false);
+    expect(matchesFoldedFields([null, undefined, "CMPE 150", "Introduction to Computing"], compileFoldedQuery("null"))).toBe(false);
+    expect(matchesFoldedFields(["CMPE 150", "Introduction to Computing", "2025/2026-1"], compileFoldedQuery("cmpe computing 2025"))).toBe(true);
+  });
+
+  it("preserves strict weak ordering for NaN/null/mixed values and proper English vs Turkish locale collation", () => {
+    const nums = [10, Number.NaN, 2, undefined, 5, null, 0, 1];
+    nums.sort((a, b) => compareSortValues(a, b, "asc", "en"));
+    expect(nums.slice(0, 5)).toEqual([0, 1, 2, 5, 10]);
+
+    // Mixed-case English titles must not invert I/i under Turkish dotless-I collation
+    expect(compareSortValues("MICROECONOMICS", "Microbiology", "asc", "en")).toBeGreaterThan(0);
+    expect(compareSortValues("HISTORY", "High", "asc", "en")).toBeGreaterThan(0);
+
+    // Turkish names sort Ç/İ/Ö before Z
+    const trNames = ["Zeynep", "Çağrı", "İsmail", "Özlem", "Ahmet"];
+    trNames.sort(compareLocaleTr);
+    expect(trNames).toEqual(["Ahmet", "Çağrı", "İsmail", "Özlem", "Zeynep"]);
   });
 });

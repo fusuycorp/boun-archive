@@ -17,6 +17,7 @@
     buildOfficialScheduleUrl,
     type OfficialDepartment 
   } from "$lib/data/officialSchedule";
+  import { compileFoldedQuery, matchesFoldedFields } from "$lib/utils";
 
   // State
   let selectedSemester = $state("2026/2027-1");
@@ -37,17 +38,11 @@
     buildOfficialScheduleUrl(selectedSemester, activeDept.kisaadi, activeDept.bolum)
   );
 
-  // Filtered department directory
+  const compiledSearchQuery = $derived(compileFoldedQuery(searchQuery));
+
+  // Filtered department directory (excludes URL-encoded d.bolum slug noise like %26)
   const filteredDepartments = $derived(
-    OFFICIAL_DEPARTMENTS.filter(d => {
-      const q = searchQuery.toLowerCase().trim();
-      if (!q) return true;
-      return (
-        d.kisaadi.toLowerCase().includes(q) ||
-        d.name.toLowerCase().includes(q) ||
-        d.bolum.toLowerCase().includes(q)
-      );
-    })
+    OFFICIAL_DEPARTMENTS.filter((d) => matchesFoldedFields([d.kisaadi, d.name], compiledSearchQuery))
   );
 
   // Quick select common departments

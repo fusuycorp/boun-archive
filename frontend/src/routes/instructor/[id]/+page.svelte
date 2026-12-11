@@ -1,7 +1,7 @@
 <script lang="ts">
   import { page } from "$app/state";
   import { User, History, BookOpen, Clock, Calendar, Download, Info, ArrowLeft, Search, ArrowRight, ExternalLink } from "lucide-svelte";
-  import { exportToCSV, formatSlotTime } from "$lib/utils";
+  import { compileFoldedQuery, exportToCSV, formatSlotTime, matchesFoldedFields } from "$lib/utils";
   import { generateInstructorJsonLd, serializeJsonLd } from "$lib/semantic";
   import type { InstructorHistoryItem, InstructorCourseSummary } from "$lib/types";
   import type { PageData } from "./$types";
@@ -63,45 +63,28 @@
       .sort((a, b) => b.total_offerings - a.total_offerings);
   });
 
+  let compiledSearchQuery = $derived(compileFoldedQuery(searchQuery));
+
   let filteredCoursesSummary = $derived.by(() => {
-    const list = coursesSummary;
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return list;
-    const qNoSpace = q.replace(/\s+/g, "");
-    return list.filter(c => {
-      const code = c.course_code.toLowerCase();
-      const raw = c.course_code.replace(/\s+/g, "").toLowerCase();
-      const title = (c.title || "").toLowerCase();
-      const secMatch = c.sections.some(s => {
-        const fullSec = `${code}.${s}`.toLowerCase();
-        const fullSecRaw = `${raw}.${s}`.toLowerCase();
-        return s.toLowerCase() === q || fullSec.includes(q) || fullSecRaw.includes(qNoSpace);
-      });
-      return code.includes(q) || raw.includes(qNoSpace) || title.includes(q) || secMatch;
+    if (compiledSearchQuery.length === 0) return coursesSummary;
+    return coursesSummary.filter((c) => {
+      const rawCode = c.course_code.replace(/\s+/g, "");
+      const sectionFields = c.sections.flatMap((s) => [s, `${c.course_code}.${s}`, `${rawCode}.${s}`]);
+      return matchesFoldedFields([c.course_code, rawCode, c.title, ...sectionFields], compiledSearchQuery);
     });
   });
 
   let filteredHistory = $derived.by(() => {
     if (!legacyData?.history) return [];
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return legacyData.history;
-    const qNoSpace = q.replace(/\s+/g, "");
+    if (compiledSearchQuery.length === 0) return legacyData.history;
     return legacyData.history.filter((item: InstructorHistoryItem) => {
-      const sec = (item.section || "").toLowerCase();
-      const code = item.course_code.toLowerCase();
-      const fullCode = `${item.course_code}${item.section ? `.${item.section}` : ""}`.toLowerCase();
-      const rawCode = item.course_code.replace(/\s+/g, "").toLowerCase();
-      const rawFullCode = `${rawCode}${item.section ? `.${item.section}` : ""}`.toLowerCase();
-      const title = (item.title || "").toLowerCase();
-      const term = (item.term || "").toLowerCase();
-      return (
-        code.includes(q) ||
-        rawCode.includes(qNoSpace) ||
-        fullCode.includes(q) ||
-        rawFullCode.includes(qNoSpace) ||
-        title.includes(q) ||
-        term.includes(q) ||
-        (sec && sec === q)
+      const rawCode = item.course_code.replace(/\s+/g, "");
+      const sec = item.section || "";
+      const fullCode = sec ? `${item.course_code}.${sec}` : item.course_code;
+      const rawFullCode = sec ? `${rawCode}.${sec}` : rawCode;
+      return matchesFoldedFields(
+        [item.course_code, rawCode, fullCode, rawFullCode, item.title, item.term, sec],
+        compiledSearchQuery
       );
     });
   });

@@ -27,6 +27,7 @@ from meilisearch.errors import MeilisearchApiError
 from redis import asyncio as aioredis
 from sqlalchemy import func, or_, text
 from sqlalchemy import inspect as sa_inspect
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, defer, joinedload, selectinload
 
 from . import database, models, schemas
@@ -52,11 +53,13 @@ from .semantic import (
 from .sync import (
     apply_deltas_batch,
     ensure_schema_columns,
+    fold_turkish_ascii,
     normalize_code,
     normalize_code_compact,
     normalize_section,
     record_scrape_summary,
     repair_desc_url_query,
+    search_instructors_folded,
     verify_webhook_signature,
     wait_meili_tasks,
 )
@@ -155,7 +158,7 @@ def custom_key_builder(
     cache_key = hashlib.md5(
         f"{func.__module__}:{func.__name__}:{filtered_args}:{filtered_kwargs}:{accept_hdr}".encode()
     ).hexdigest()
-    return f"{namespace}:v2:{cache_key}"
+    return f"{namespace}:v3:{cache_key}"
 
 _MEILI_BOOT_ADVISORY_LOCK_ID = 4288193
 
@@ -478,7 +481,7 @@ def _get_global_facets_from_db(db: Session) -> dict:
         raise HTTPException(status_code=503, detail="Database facet service temporarily unavailable")
 
 
-def _apply_db_search_query_filter(query: Any, q: str) -> tuple[Any, bool]:
+def _apply_db_search_query_filter(query: Any, q: str, db: Session | None = None) -> tuple[Any, bool]:
     if not q or not q.strip():
         return query, False
     clean_q = escape_sql_wildcards(q.strip())
@@ -494,42 +497,58 @@ def _apply_db_search_query_filter(query: Any, q: str) -> tuple[Any, bool]:
             == func.upper(func.replace(models.Course.course_code, " ", "")),
         )
     )
-    query = query.filter(
-        or_(
-            models.Course.course_code.ilike(pattern, escape="\\"),
-            func.replace(models.Course.course_code, " ", "").ilike(pattern_nospace, escape="\\"),
-            models.Course.title.ilike(pattern, escape="\\"),
-            models.Course.dept_kisaadi.ilike(pattern, escape="\\"),
-            func.replace(models.Course.dept_kisaadi, " ", "").ilike(pattern_nospace, escape="\\"),
-            models.Instructor.full_name.ilike(pattern, escape="\\"),
-            models.Department.bolum.ilike(pattern, escape="\\"),
-            models.Course.syllabus_text.ilike(pattern, escape="\\"),
-            models.CourseCatalog.canonical_text.ilike(pattern, escape="\\"),
-        )
-    )
+    predicates: list[Any] = [
+        models.Course.course_code.ilike(pattern, escape="\\"),
+        func.replace(models.Course.course_code, " ", "").ilike(pattern_nospace, escape="\\"),
+        models.Course.title.ilike(pattern, escape="\\"),
+        models.Course.dept_kisaadi.ilike(pattern, escape="\\"),
+        func.replace(models.Course.dept_kisaadi, " ", "").ilike(pattern_nospace, escape="\\"),
+        models.Instructor.full_name.ilike(pattern, escape="\\"),
+        models.Department.bolum.ilike(pattern, escape="\\"),
+        models.Course.syllabus_text.ilike(pattern, escape="\\"),
+        models.CourseCatalog.canonical_text.ilike(pattern, escape="\\"),
+    ]
+    if db is not None:
+        matched_inst_ids = [
+            inst_id for inst_id, _ in search_instructors_folded(db, q, word_prefix=True, max_results=200)
+        ]
+        if matched_inst_ids:
+            predicates.append(models.Course.instructor_id.in_(matched_inst_ids))
+    query = query.filter(or_(*predicates))
     return query, True
 
 
-_TR_FOLD_TABLE = str.maketrans({"İ": "i", "I": "ı", "Ğ": "ğ", "Ü": "ü", "Ş": "ş", "Ö": "ö", "Ç": "ç"})
-
-
-def _turkish_fold(text_val: str) -> str:
-    return text_val.strip().translate(_TR_FOLD_TABLE).casefold().replace("i\u0307", "i")
-
-
 def _resolve_instructor_ids(db: Session, instructor_query: str) -> list[int]:
-    clean_inst = instructor_query.strip()
-    if not clean_inst:
+    target_fold = fold_turkish_ascii(instructor_query)
+    if not target_fold:
         return []
-    exact = db.query(models.Instructor.id).filter(models.Instructor.full_name == clean_inst).first()
-    if exact is not None:
-        return [exact[0]]
-    target_fold = _turkish_fold(clean_inst)
     return [
         inst_id
         for inst_id, full_name in db.query(models.Instructor.id, models.Instructor.full_name).all()
-        if full_name and _turkish_fold(full_name) == target_fold
+        if full_name and fold_turkish_ascii(full_name) == target_fold
     ]
+
+
+def _apply_db_instructor_filter(
+    query: Any,
+    instructor: str | None,
+    has_instructor_join: bool,
+    db: Session | None,
+) -> tuple[Any, bool]:
+    clean_inst = (instructor or "").strip()
+    if not clean_inst:
+        return query, has_instructor_join
+    if fold_turkish_ascii(clean_inst) == "tba":
+        return query.filter(models.Course.instructor_id.is_(None)), has_instructor_join
+    if db is not None:
+        matched_ids = _resolve_instructor_ids(db, clean_inst)
+        if matched_ids:
+            return query.filter(models.Course.instructor_id.in_(matched_ids)), has_instructor_join
+        return query.filter(models.Course.instructor_id == -1), has_instructor_join
+    if not has_instructor_join:
+        query = query.join(models.Instructor)
+        has_instructor_join = True
+    return query.filter(func.upper(models.Instructor.full_name) == clean_inst.upper()), has_instructor_join
 
 
 def _apply_db_search_filters(
@@ -549,18 +568,7 @@ def _apply_db_search_filters(
         clean_depts = [d.strip().upper() for d in dept if d and d.strip()]
         if clean_depts:
             query = query.filter(models.Course.dept_kisaadi.in_(clean_depts))
-    if instructor and instructor.strip():
-        if db is not None:
-            matched_ids = _resolve_instructor_ids(db, instructor)
-            if matched_ids:
-                query = query.filter(models.Course.instructor_id.in_(matched_ids))
-            else:
-                query = query.filter(models.Course.instructor_id == -1)
-        else:
-            if not has_instructor_join:
-                query = query.join(models.Instructor)
-                has_instructor_join = True
-            query = query.filter(func.upper(models.Instructor.full_name) == instructor.strip().upper())
+    query, has_instructor_join = _apply_db_instructor_filter(query, instructor, has_instructor_join, db)
     if has_syllabus is not None:
         query = query.filter(models.Course.has_syllabus.is_(has_syllabus))
     return query, has_instructor_join
@@ -632,7 +640,7 @@ def _search_courses_from_db(
             joinedload(models.Course.instructor),
             selectinload(models.Course.slots).joinedload(models.CourseSlot.room),
         )
-        query, has_instructor_join = _apply_db_search_query_filter(query, q)
+        query, has_instructor_join = _apply_db_search_query_filter(query, q, db=db)
         query, has_instructor_join = _apply_db_search_filters(
             query, term, dept, instructor, has_syllabus, has_instructor_join, db=db
         )
@@ -771,6 +779,7 @@ def _build_meili_filter(
     dept: list[str] | None,
     instructor: str | None,
     has_syllabus: bool | None,
+    instructor_ids: list[int] | None = None,
 ) -> str | None:
     filter_list: list[str] = []
     if term:
@@ -781,8 +790,13 @@ def _build_meili_filter(
         clause = _meili_or_clause("dept_code", dept, uppercase=True)
         if clause:
             filter_list.append(clause)
-    if instructor:
-        filter_list.append(f"instructor = '{escape_meili_filter(instructor)}'")
+    clean_inst = (instructor or "").strip()
+    if instructor_ids:
+        id_terms = [f"instructor_id = {int(inst_id)}" for inst_id in instructor_ids]
+        filter_list.append(f"({' OR '.join(id_terms)})")
+    elif clean_inst:
+        meili_inst = "TBA" if fold_turkish_ascii(clean_inst) == "tba" else clean_inst
+        filter_list.append(f"instructor = '{escape_meili_filter(meili_inst)}'")
     if has_syllabus is not None:
         filter_list.append(f"has_syllabus = {'true' if has_syllabus else 'false'}")
     return " AND ".join(filter_list) if filter_list else None
@@ -826,21 +840,33 @@ def _is_meili_index_empty(index: Any) -> bool:
     return is_empty
 
 
-@app.get("/v1/search")
-@cache(expire=600)
-def search_courses(
-    q: str = "",
-    term: list[str] = Query(None),
-    dept: list[str] = Query(None),
-    instructor: str | None = None,
-    has_syllabus: bool | None = Query(None),
-    sort_by: str | None = Query(None),
-    sort_order: Literal["asc", "desc"] = "asc",
-    limit: int = Query(20, ge=0, le=500),
-    offset: int = Query(0, ge=0, le=10_000),
-    db: Session = Depends(database.get_db),
-):
-    meili_filter = _build_meili_filter(term, dept, instructor, has_syllabus)
+def _resolve_meili_instructor_ids(db: Session, instructor: str | None) -> list[int] | None:
+    clean_inst = (instructor or "").strip()
+    if not clean_inst or fold_turkish_ascii(clean_inst) == "tba":
+        return None
+    try:
+        resolved = _resolve_instructor_ids(db, clean_inst)
+        return resolved or None
+    except SQLAlchemyError as exc:
+        logger.warning("PG instructor lookup failed during Meilisearch search; falling back to name filter: %s", exc)
+        return None
+
+
+def _execute_search_courses(
+    db: Session,
+    q: str,
+    term: list[str] | None,
+    dept: list[str] | None,
+    instructor: str | None,
+    has_syllabus: bool | None,
+    sort_by: str | None,
+    sort_order: str,
+    limit: int,
+    offset: int,
+) -> tuple[Any, bool]:
+    clean_instructor = (instructor or "").strip() or None
+    instructor_ids = _resolve_meili_instructor_ids(db, clean_instructor)
+    meili_filter = _build_meili_filter(term, dept, clean_instructor, has_syllabus, instructor_ids=instructor_ids)
     sort_list = _build_meili_sort(sort_by, sort_order)
 
     try:
@@ -863,30 +889,124 @@ def search_courses(
             unfiltered = not q.strip() and not meili_filter
             if unfiltered or _is_meili_index_empty(index):
                 db_res = _search_courses_from_db(
-                    db, q, term, dept, instructor, sort_by, sort_order, limit, offset, has_syllabus=has_syllabus
+                    db, q, term, dept, clean_instructor, sort_by, sort_order, limit, offset, has_syllabus=has_syllabus
                 )
                 if db_res.get("totalHits", 0) > 0:
                     logger.warning(
                         "Meilisearch index 'courses' returned 0 hits (index empty) while PG has %d; serving PG fallback",
                         db_res["totalHits"],
                     )
-                    return JSONResponse(content=db_res, headers={"Cache-Control": "no-store"})
+                    return JSONResponse(content=db_res, headers={"Cache-Control": "no-store"}), False
                 if not unfiltered:
-                    return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
-        return result
+                    return JSONResponse(content=result, headers={"Cache-Control": "no-store"}), False
+        return result, True
     except MeilisearchApiError as e:
         if e.code == "index_not_found":
             logger.warning("Meilisearch index 'courses' not ready during search; raising 503 to avoid caching empty state")
             raise HTTPException(status_code=503, detail="Search index is initializing")
         logger.warning("Meilisearch API error, falling back to PostgreSQL: %s", e)
-        return _search_courses_from_db(
-            db, q, term, dept, instructor, sort_by, sort_order, limit, offset, has_syllabus=has_syllabus
+        db_res = _search_courses_from_db(
+            db, q, term, dept, clean_instructor, sort_by, sort_order, limit, offset, has_syllabus=has_syllabus
         )
+        return JSONResponse(content=db_res, headers={"Cache-Control": "no-store"}), False
     except Exception as e:
         logger.warning("Meilisearch search error, falling back to PostgreSQL: %s", e)
-        return _search_courses_from_db(
-            db, q, term, dept, instructor, sort_by, sort_order, limit, offset, has_syllabus=has_syllabus
+        db_res = _search_courses_from_db(
+            db, q, term, dept, clean_instructor, sort_by, sort_order, limit, offset, has_syllabus=has_syllabus
         )
+        return JSONResponse(content=db_res, headers={"Cache-Control": "no-store"}), False
+
+
+def _get_search_cache_context(request: Request | None) -> tuple[Any, Any, str] | None:
+    if not FastAPICache.get_enable():
+        return None
+    if request is not None and request.headers.get("Cache-Control") == "no-store":
+        return None
+    try:
+        return FastAPICache.get_backend(), FastAPICache.get_coder(), FastAPICache.get_prefix()
+    except AssertionError:
+        return None
+
+
+@app.get("/v1/search")
+async def search_courses(
+    request: Request,
+    response: Response,
+    q: str = "",
+    term: list[str] = Query(None),
+    dept: list[str] = Query(None),
+    instructor: str | None = None,
+    has_syllabus: bool | None = Query(None),
+    sort_by: str | None = Query(None),
+    sort_order: Literal["asc", "desc"] = "asc",
+    limit: int = Query(20, ge=0, le=500),
+    offset: int = Query(0, ge=0, le=10_000),
+    db: Session = Depends(database.get_db),
+):
+    expire = 600
+    cache_ctx = _get_search_cache_context(request)
+    cache_key: str | None = None
+    if cache_ctx is not None:
+        backend, coder, prefix = cache_ctx
+        cache_key = custom_key_builder(
+            search_courses,
+            f"{prefix}:",
+            request=request,
+            response=response,
+            args=(),
+            kwargs={
+                "q": q,
+                "term": term,
+                "dept": dept,
+                "instructor": instructor,
+                "has_syllabus": has_syllabus,
+                "sort_by": sort_by,
+                "sort_order": sort_order,
+                "limit": limit,
+                "offset": offset,
+            },
+        )
+        if request.headers.get("Cache-Control") != "no-cache":
+            try:
+                ttl, cached = await backend.get_with_ttl(cache_key)
+                if cached is not None:
+                    response.headers.update(
+                        {
+                            "Cache-Control": f"max-age={ttl}",
+                            FastAPICache.get_cache_status_header(): "HIT",
+                        }
+                    )
+                    return coder.decode(cached)
+            except Exception:
+                logger.warning("Error retrieving search cache key '%s'", cache_key, exc_info=True)
+
+    result, cacheable = await asyncio.to_thread(
+        _execute_search_courses,
+        db,
+        q,
+        term,
+        dept,
+        instructor,
+        has_syllabus,
+        sort_by,
+        sort_order,
+        limit,
+        offset,
+    )
+    if cacheable and cache_ctx is not None and cache_key is not None:
+        backend, coder, _ = cache_ctx
+        try:
+            encoded = coder.encode(result)
+            await backend.set(cache_key, encoded, expire)
+            response.headers.update(
+                {
+                    "Cache-Control": f"max-age={expire}",
+                    FastAPICache.get_cache_status_header(): "MISS",
+                }
+            )
+        except Exception:
+            logger.warning("Error setting search cache key '%s'", cache_key, exc_info=True)
+    return result
 
 @app.get("/v1/facets")
 @cache(expire=3600)
@@ -1252,11 +1372,15 @@ def get_instructors(
     limit: int = Query(50, ge=1, le=500),
     db: Session = Depends(database.get_db),
 ):
-    query = db.query(models.Instructor)
-    if q:
-        clean_q = escape_sql_wildcards(q.strip())
-        query = query.filter(models.Instructor.full_name.ilike(f"%{clean_q}%", escape="\\"))
-    return query.limit(limit).all()
+    if not q or not q.strip():
+        return (
+            db.query(models.Instructor)
+            .order_by(models.Instructor.full_name.asc())
+            .limit(limit)
+            .all()
+        )
+    matches = search_instructors_folded(db, q)[:limit]
+    return [{"id": inst_id, "full_name": full_name} for inst_id, full_name in matches]
 
 @app.get("/v1/instructors/{instructor_id}")
 @cache(expire=3600)

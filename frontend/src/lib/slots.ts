@@ -1,4 +1,5 @@
 import { isInterCampusCommute, resolveRoomLocation } from "./campus";
+import { foldAscii } from "./utils";
 
 export type SessionKind = "class" | "ps" | "lab";
 
@@ -71,21 +72,6 @@ const EXPLICIT_SESSION_KINDS = new Set<string>(["class", "ps", "lab"]);
 const ROOM_PLACEHOLDERS = new Set<string>(["N/A", "TBA", "UNKNOWN", "UNASSIGNED", "NONE", "NULL", "-"]);
 const PS_LABEL_RE = /^(?:p\.?\s*s\.?|problem\s+session|uygulama)(?:\s*\d+)?$/i;
 const LAB_LABEL_RE = /^(?:lab(?:oratory|oratuvar)?\.?)(?:\s*\d+)?$/i;
-
-function foldAscii(raw: string): string {
-  return raw
-    .trim()
-    .replace(/[İIı]/g, "i")
-    .replace(/[Şş]/g, "s")
-    .replace(/[Ğğ]/g, "g")
-    .replace(/[Üü]/g, "u")
-    .replace(/[Öö]/g, "o")
-    .replace(/[Çç]/g, "c")
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/\s+/g, " ")
-    .toLowerCase();
-}
 
 /**
  * Classifies a slot into the canonical SessionKind union.

@@ -12,6 +12,7 @@ import logging
 import math
 import os
 import re
+import unicodedata
 import urllib.parse
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -50,11 +51,73 @@ _PS_LABEL_RE = re.compile(r"^(?:p\.?\s*s\.?|problem\s+session|uygulama)(?:\s*\d+
 _LAB_LABEL_RE = re.compile(r"^(?:lab(?:oratory|oratuvar)?\.?)(?:\s*\d+)?$")
 
 
-def _ascii_fold_label(value: str | None) -> str:
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200d\ufeff]")
+
+
+def fold_turkish_ascii(value: str | None) -> str:
+    """Fold Turkish and Latin diacritics into normalized lowercase ASCII for search matching."""
     if not value:
         return ""
-    folded = str(value).translate(_ASCII_FOLD_TABLE).casefold().replace("i\u0307", "i")
-    return " ".join(folded.split()).strip()
+    cleaned = _ZERO_WIDTH_RE.sub("", str(value))
+    translated = cleaned.translate(_ASCII_FOLD_TABLE)
+    decomposed = unicodedata.normalize("NFKD", translated)
+    stripped = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+    return " ".join(stripped.casefold().split()).strip()
+
+
+_ascii_fold_label = fold_turkish_ascii
+
+
+def _score_instructor_name(
+    folded_name: str,
+    folded_q: str,
+    tokens: list[str],
+    word_prefix: bool,
+) -> int | None:
+    words = folded_name.split()
+    matched = (
+        all(any(w.startswith(tok) for w in words) for tok in tokens)
+        if word_prefix
+        else all(tok in folded_name for tok in tokens)
+    )
+    if not matched:
+        return None
+    if folded_name == folded_q:
+        return 0
+    if folded_name.startswith(folded_q):
+        return 1
+    if any(word.startswith(tokens[0]) for word in words):
+        return 2
+    return 3
+
+
+def search_instructors_folded(
+    db: Session,
+    query_text: str,
+    *,
+    word_prefix: bool = False,
+    max_results: int | None = None,
+) -> list[tuple[int, str]]:
+    """Token-AND diacritic-insensitive instructor search with deterministic relevance ranking."""
+    folded_q = fold_turkish_ascii(query_text)
+    tokens = folded_q.split()
+    if not tokens or (word_prefix and len(folded_q) < 2):
+        return []
+
+    scored: list[tuple[int, str, int, str]] = []
+    # mimodept: in-memory instructor fold scan <- <=20k instructors (~2.6k today) -> add indexed search_name column if instructors > 20k
+    for inst_id, full_name in db.query(models.Instructor.id, models.Instructor.full_name).all():
+        if not full_name:
+            continue
+        folded_name = fold_turkish_ascii(full_name)
+        rank = _score_instructor_name(folded_name, folded_q, tokens, word_prefix)
+        if rank is not None:
+            scored.append((rank, folded_name, inst_id, full_name))
+
+    scored.sort(key=lambda row: (row[0], row[1], row[2]))
+    if max_results is not None:
+        scored = scored[:max_results]
+    return [(inst_id, full_name) for _, _, inst_id, full_name in scored]
 
 
 def normalize_session_type(

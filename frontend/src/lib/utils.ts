@@ -130,3 +130,113 @@ export function sanitizeObikasUrl(raw?: string | null): string | null {
     return null;
   }
 }
+
+const ZERO_WIDTH_RE = /[\u200B-\u200D\uFEFF]/g;
+const TR_COLLATOR = new Intl.Collator("tr", { sensitivity: "base", numeric: true });
+const EN_COLLATOR = new Intl.Collator("en", { sensitivity: "base", numeric: true });
+
+/**
+ * Folds Turkish and Latin diacritics into normalized lowercase ASCII for search matching.
+ * Matches backend `fold_turkish_ascii` (NFKD, all Unicode Mn combining marks, ß -> ss, ZWSP stripped).
+ */
+export function foldAscii(raw: string | null | undefined): string {
+  if (!raw) return "";
+  return raw
+    .replace(ZERO_WIDTH_RE, "")
+    .replace(/[İIı]/g, "i")
+    .replace(/[Şş]/g, "s")
+    .replace(/[Ğğ]/g, "g")
+    .replace(/[Üü]/g, "u")
+    .replace(/[Öö]/g, "o")
+    .replace(/[Çç]/g, "c")
+    .replace(/[ßẞ]/g, "ss")
+    .normalize("NFKD")
+    .replace(/\p{Mn}/gu, "")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Pre-compiles a search query once per keystroke into folded whitespace tokens.
+ */
+export function compileFoldedQuery(query: string | null | undefined): string[] {
+  const folded = foldAscii(query);
+  return folded ? folded.split(" ") : [];
+}
+
+/**
+ * Matches pre-compiled query tokens against non-nullish string fields.
+ * Single-character tokens require a word-prefix match (e.g. "KB 1" rejects "KB 210");
+ * tokens of length >= 2 allow substring matches across folded fields.
+ */
+export function matchesFoldedFields(
+  fields: ReadonlyArray<string | null | undefined>,
+  tokens: readonly string[]
+): boolean {
+  if (tokens.length === 0) return true;
+  const parts: string[] = [];
+  for (const field of fields) {
+    if (typeof field !== "string" || field.length === 0) continue;
+    const folded = foldAscii(field);
+    if (folded) parts.push(folded);
+  }
+  if (parts.length === 0) return false;
+  const combined = parts.join(" ");
+  const words = combined.split(" ");
+  return tokens.every((tok) =>
+    tok.length === 1
+      ? words.some((w) => w.startsWith(tok))
+      : combined.includes(tok)
+  );
+}
+
+/**
+ * Convenience wrapper matching a raw query against a single string after Turkish/ASCII folding.
+ */
+export function matchesFoldedQuery(
+  haystack: string | null | undefined,
+  query: string | null | undefined
+): boolean {
+  return matchesFoldedFields([haystack], compileFoldedQuery(query));
+}
+
+/**
+ * Hoisted Turkish locale comparator with natural numeric ordering.
+ */
+export function compareLocaleTr(a: string | null | undefined, b: string | null | undefined): number {
+  return TR_COLLATOR.compare(a ?? "", b ?? "");
+}
+
+function isMissingSortValue(val: unknown): boolean {
+  if (val === null || val === undefined || val === "") return true;
+  if (typeof val === "number") return !Number.isFinite(val);
+  return false;
+}
+
+/**
+ * Strict weak ordering comparator for mixed/nullable table cells.
+ * Missing/non-finite values always sort last; finite numbers compare numerically;
+ * strings compare via a hoisted Intl.Collator ("en" for English/code columns, "tr" for Turkish names).
+ */
+export function compareSortValues(
+  valA: unknown,
+  valB: unknown,
+  dir: "asc" | "desc",
+  locale: "tr" | "en" = "en"
+): number {
+  const missA = isMissingSortValue(valA);
+  const missB = isMissingSortValue(valB);
+  if (missA && missB) return 0;
+  if (missA) return 1;
+  if (missB) return -1;
+
+  const mul = dir === "asc" ? 1 : -1;
+  const numA = typeof valA === "number";
+  const numB = typeof valB === "number";
+  if (numA && numB) return (valA - valB) * mul;
+  if (numA !== numB) return (numA ? -1 : 1) * mul;
+
+  const collator = locale === "tr" ? TR_COLLATOR : EN_COLLATOR;
+  return collator.compare(String(valA), String(valB)) * mul;
+}

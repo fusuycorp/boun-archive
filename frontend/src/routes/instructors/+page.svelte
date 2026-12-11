@@ -13,7 +13,8 @@
 
   async function searchInstructors() {
     if (searchAbortController) searchAbortController.abort();
-    if (query.length < 2) {
+    const cleanQuery = query.trim();
+    if (cleanQuery.length < 2) {
       searchAbortController = null;
       instructors = [];
       loading = false;
@@ -23,7 +24,7 @@
     searchAbortController = controller;
     loading = true;
     try {
-      const res = await fetch(`${API_BASE}/v1/instructors?q=${encodeURIComponent(query)}`, {
+      const res = await fetch(`${API_BASE}/v1/instructors?q=${encodeURIComponent(cleanQuery)}`, {
         signal: controller.signal
       });
       if (searchAbortController !== controller) return;

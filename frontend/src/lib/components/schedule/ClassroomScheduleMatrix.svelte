@@ -18,7 +18,14 @@
   } from "lucide-svelte";
   import { API_BASE } from "$lib/config";
   import { fetchJsonCached } from "$lib/cache";
-  import { exportToCSV, matchRequestedTerm, selectDefaultTerm } from "$lib/utils";
+  import {
+    compareLocaleTr,
+    compileFoldedQuery,
+    exportToCSV,
+    matchRequestedTerm,
+    matchesFoldedFields,
+    selectDefaultTerm
+  } from "$lib/utils";
   import { resolveRoomLocation } from "$lib/campus";
   import { normalizeSessionKind, SESSION_KIND_META } from "$lib/slots";
   import type { Term, GhostScheduleItem, FacetDistribution } from "$lib/types";
@@ -101,7 +108,7 @@
     if (idxA !== -1 && idxB !== -1) return idxA - idxB;
     if (idxA !== -1) return -1;
     if (idxB !== -1) return 1;
-    return a.localeCompare(b);
+    return compareLocaleTr(a, b);
   }
 
   function normalizeCampusName(campus?: string): string {
@@ -193,12 +200,21 @@
     }
     return Array.from(bCountMap.entries())
       .map(([name, roomSet]) => ({ name, count: roomSet.size }))
-      .sort((a, b) => a.name.localeCompare(b.name));
+      .sort((a, b) => compareLocaleTr(a.name, b.name));
   });
 
-  function roomMatchesQuery(room: string, building: string, q: string): boolean {
-    if (!q) return true;
-    return room.toLowerCase().includes(q) || building.toLowerCase().includes(q);
+  const compiledRoomQuery = $derived(compileFoldedQuery(roomSearch));
+  const compiledDeptQuery = $derived(compileFoldedQuery(deptSearch));
+
+  function roomMatchesQuery(room: string, building: string, tokens: readonly string[]): boolean {
+    return matchesFoldedFields([room, room.replace(/\s+/g, ""), building], tokens);
+  }
+
+  function isRoomIncluded(room: string, building: string, cName: string): boolean {
+    if (!roomMatchesQuery(room, building, compiledRoomQuery)) return false;
+    if (selectedCampuses.length > 0 && !selectedCampuses.includes(cName)) return false;
+    if (selectedBuilding && building !== selectedBuilding) return false;
+    return matchesAvailability(room, availabilityFilter, selectedHour, conflictRoomNames, slotMap);
   }
 
   let buildingGroups = $derived.by(() => {
@@ -207,15 +223,11 @@
         ? Array.from(roomLocationMap.keys())
         : Array.from(new Set(filteredSchedule.map(s => s.room_name)));
     const bMap = new Map<string, { campus: string; rooms: string[] }>();
-    const q = roomSearch.toLowerCase().trim();
 
     for (const room of activeRooms) {
       const loc = roomLocationMap.get(room) || resolveRoomLocation(room);
       const cName = normalizeCampusName(loc.campus);
-      if (!roomMatchesQuery(room, loc.building, q)) continue;
-      if (selectedCampuses.length > 0 && !selectedCampuses.includes(cName)) continue;
-      if (selectedBuilding && loc.building !== selectedBuilding) continue;
-      if (!matchesAvailability(room, availabilityFilter, selectedHour, conflictRoomNames, slotMap)) continue;
+      if (!isRoomIncluded(room, loc.building, cName)) continue;
 
       if (!bMap.has(loc.building)) {
         bMap.set(loc.building, { campus: cName, rooms: [] });
@@ -224,8 +236,12 @@
     }
 
     return Array.from(bMap.entries())
-      .map(([building, data]) => ({ building, campus: data.campus, rooms: data.rooms.sort() }))
-      .sort((a, b) => a.building.localeCompare(b.building));
+      .map(([building, data]) => ({
+        building,
+        campus: data.campus,
+        rooms: data.rooms.sort(compareLocaleTr)
+      }))
+      .sort((a, b) => compareLocaleTr(a.building, b.building));
   });
 
   // Hierarchical Campus -> Building groups for clean tabular presentation
@@ -246,12 +262,12 @@
 
   let totalVisibleRooms = $derived(buildingGroups.reduce((sum, g) => sum + g.rooms.length, 0));
 
+  const sortedDepts = $derived(
+    globalFacets.dept_code ? Object.keys(globalFacets.dept_code).sort(compareLocaleTr) : []
+  );
+
   const filteredDepts = $derived(
-    globalFacets.dept_code 
-      ? Object.keys(globalFacets.dept_code)
-          .sort()
-          .filter(d => d.toLowerCase().includes(deptSearch.toLowerCase()))
-      : []
+    sortedDepts.filter((d) => matchesFoldedFields([d], compiledDeptQuery))
   );
 
   function toggleCampus(campusName: string) {

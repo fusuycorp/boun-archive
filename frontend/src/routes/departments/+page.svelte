@@ -4,7 +4,7 @@
   import { page } from "$app/state";
   import { BookOpen, Search, ChevronRight, User, Download, AlertTriangle, RotateCcw } from "lucide-svelte";
   import { API_BASE } from "$lib/config";
-  import { exportToCSV } from "$lib/utils";
+  import { compareSortValues, compileFoldedQuery, exportToCSV, matchesFoldedFields } from "$lib/utils";
   import { generateDepartmentsJsonLd, serializeJsonLd } from "$lib/semantic";
   import DeptCourseTable from "$lib/components/departments/DeptCourseTable.svelte";
   import DeptInstructorTable from "$lib/components/departments/DeptInstructorTable.svelte";
@@ -322,31 +322,27 @@
     };
   });
 
+  const compiledDeptQuery = $derived(compileFoldedQuery(deptSearch));
+
   const filteredDepts = $derived(
-    departments.filter(d => 
-      d.kisaadi.toLowerCase().includes(deptSearch.toLowerCase()) || 
-      d.bolum.toLowerCase().includes(deptSearch.toLowerCase())
-    )
+    departments.filter((d) => matchesFoldedFields([d.kisaadi, d.bolum], compiledDeptQuery))
   );
 
   const sortedCourses = $derived(
-    [...uniqueCourses].sort((a, b) => {
-      const valA = a[courseSortColumn] ?? "";
-      const valB = b[courseSortColumn] ?? "";
-      if (valA < valB) return courseSortDirection === "asc" ? -1 : 1;
-      if (valA > valB) return courseSortDirection === "asc" ? 1 : -1;
-      return 0;
-    })
+    [...uniqueCourses].sort(
+      (a, b) =>
+        compareSortValues(a[courseSortColumn], b[courseSortColumn], courseSortDirection, "en") ||
+        compareSortValues(a.course_code, b.course_code, "asc", "en")
+    )
   );
 
   const sortedInstructors = $derived(
-    [...deptInstructors].sort((a, b) => {
-      const valA = a[instructorSortColumn] ?? "";
-      const valB = b[instructorSortColumn] ?? "";
-      if (valA < valB) return instructorSortDirection === "asc" ? -1 : 1;
-      if (valA > valB) return instructorSortDirection === "asc" ? 1 : -1;
-      return 0;
-    })
+    [...deptInstructors].sort(
+      (a, b) =>
+        compareSortValues(a[instructorSortColumn], b[instructorSortColumn], instructorSortDirection, "tr") ||
+        compareSortValues(a.full_name, b.full_name, "asc", "tr") ||
+        a.id - b.id
+    )
   );
 </script>
 
