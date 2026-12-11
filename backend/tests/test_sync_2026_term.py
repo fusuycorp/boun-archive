@@ -585,3 +585,45 @@ def test_sync_scraper_departments_resolves_raw_codes_from_csv_and_upstream():
     assert by_code["AE"] == "SCHOOL OF FOREIGN LANGUAGES"
     assert by_code["AD"] == "MANAGEMENT"
     assert by_code["NEWD"] == "NEW DEPARTMENT"
+
+
+def test_reconcile_corrupted_slots_never_prunes_historical_courses_and_circuit_breaker():
+    """Corrupted-slot reconciliation without upstream_run never prunes historical rows, and >15% drop trips circuit breaker."""
+    from scripts.sync_from_scraper import _prune_missing_term_courses
+
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)()
+
+    session.add(Term(id="2019/2020-1", academic_year="2019/2020", semester_num=1))
+    # Seed 60 historical courses across CE (20) and CMPE (40)
+    for i in range(40):
+        c = Course(term_id="2019/2020-1", dept_kisaadi="CMPE", course_code=f"CMPE{100+i}", section="01", title="T")
+        session.add(c)
+        session.flush()
+        session.add(CourseSlot(course_id=c.id, day_code="", slot_hour=None))
+    for i in range(20):
+        session.add(Course(term_id="2019/2020-1", dept_kisaadi="CE", course_code=f"CE{200+i}", section="01", title="T"))
+    session.commit()
+
+    # Upstream has only 40 CMPE courses and NO upstream_run in /feeds/runs
+    upstream_payload = [
+        {"term": "2019/2020-1", "department": "CMPE", "course_code": f"CMPE{100+i}", "section": "01", "course_name": "T", "slots": []}
+        for i in range(40)
+    ]
+    client = MagicMock(spec=ScraperClient)
+    client.get.side_effect = lambda path, params=None: (
+        ["2019/2020-1"] if path == "terms" else ([] if path == "feeds/runs" else upstream_payload)
+    )
+
+    sync_terms_and_new_offerings(session, client)
+    # All 60 courses (including 20 CE courses) MUST survive, while empty placeholder slots are cleaned
+    assert session.query(Course).filter(Course.term_id == "2019/2020-1").count() == 60
+    assert session.query(CourseSlot).count() == 0
+
+    # Direct _prune_missing_term_courses with 33% drop (20/60) trips catastrophic-drop circuit breaker
+    incoming_only_cmpe = {("CMPE", f"CMPE{100+i}", "01") for i in range(40)}
+    pruned = _prune_missing_term_courses(session, "2019/2020-1", incoming_only_cmpe)
+    assert pruned == set()
+    assert session.query(Course).filter(Course.term_id == "2019/2020-1").count() == 60
+

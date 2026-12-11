@@ -699,11 +699,23 @@ def _prune_missing_term_courses(
         for cid, dept, code, sec in existing_rows
         if (dept, code, sec) not in incoming_keys
     }
-    if pruned_ids:
-        id_list = sorted(pruned_ids)
-        session.query(CourseSlot).filter(CourseSlot.course_id.in_(id_list)).delete(synchronize_session=False)
-        session.query(Course).filter(Course.id.in_(id_list)).delete(synchronize_session=False)
-        logger.info("Pruned %d dropped course(s) from term %s.", len(pruned_ids), term_id)
+    if not pruned_ids:
+        return set()
+    # Catastrophic-drop circuit breaker: refuse to wipe >15% of a populated term (>50 courses)
+    existing_count = len(existing_rows)
+    if existing_count >= 50 and (len(pruned_ids) / existing_count) > 0.15:
+        logger.error(
+            "Catastrophic-drop circuit breaker: refusing to prune %d/%d courses (%.1f%%) from term %s.",
+            len(pruned_ids),
+            existing_count,
+            (len(pruned_ids) / existing_count) * 100.0,
+            term_id,
+        )
+        return set()
+    id_list = sorted(pruned_ids)
+    session.query(CourseSlot).filter(CourseSlot.course_id.in_(id_list)).delete(synchronize_session=False)
+    session.query(Course).filter(Course.id.in_(id_list)).delete(synchronize_session=False)
+    logger.info("Pruned %d dropped course(s) from term %s.", len(pruned_ids), term_id)
     return pruned_ids
 
 
@@ -934,9 +946,10 @@ def _reconcile_term_offerings(
             if has_corrupted_slots and not count_mismatch
             else f"count mismatch ({course_count}/{upstream_run['total']} courses)"
         )
+        should_prune = bool(upstream_run is not None and count_mismatch)
         logger.info(
-            "Term '%s' needs reconciliation (%s). Starting backfill with prune_missing=True...",
-            term_id, reason,
+            "Term '%s' needs reconciliation (%s). Starting backfill with prune_missing=%s...",
+            term_id, reason, should_prune,
         )
         synced, is_complete = _backfill_term_impl(
             session,
@@ -944,7 +957,7 @@ def _reconcile_term_offerings(
             meili_index=meili_index,
             term_id=term_id,
             dry_run=dry_run,
-            prune_missing=True,
+            prune_missing=should_prune,
         )
         if not dry_run and is_complete and upstream_run is not None and (synced > 0 or upstream_run["total"] == 0):
             _mark_term_reconciled(session, term_id, upstream_run["started_at"])
