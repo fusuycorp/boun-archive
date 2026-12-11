@@ -5,6 +5,9 @@ export interface Term {
   id: string;
   academic_year: string;
   semester_num: number;
+  start_date?: string | null;
+  end_date?: string | null;
+  is_current?: boolean;
 }
 
 export interface Department {

@@ -1,5 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { page } from "$app/state";
+  import { goto } from "$app/navigation";
   import { 
     Search, 
     Filter, 
@@ -277,6 +279,31 @@
     fetchSchedule();
   }
 
+  function matchRequestedTerm(availableTerms: Term[], rawTerm: string | null): string | null {
+    const requested = rawTerm?.trim();
+    if (!requested) return null;
+    const exact = availableTerms.find((t) => t.id === requested);
+    if (exact) return exact.id;
+    const normalized = requested.replace(/\//g, "-");
+    return availableTerms.find((t) => t.id.replace(/\//g, "-") === normalized)?.id ?? null;
+  }
+
+  function resolveInitialTerm(availableTerms: Term[]): string {
+    if (availableTerms.length === 0) return "";
+    const fromUrl = matchRequestedTerm(availableTerms, page.url.searchParams.get("term"));
+    if (fromUrl) return fromUrl;
+    return availableTerms.find((t) => t.is_current)?.id ?? availableTerms[0].id;
+  }
+
+  function handleTermChange() {
+    if (selectedTerm && typeof window !== "undefined") {
+      const url = new URL(window.location.href);
+      url.searchParams.set("term", selectedTerm);
+      goto(url.toString(), { replaceState: true, noScroll: true, keepFocus: true });
+    }
+    fetchSchedule();
+  }
+
   async function fetchInitialData() {
     scheduleError = null;
     try {
@@ -292,7 +319,7 @@
       }
       
       if (terms.length > 0 && !selectedTerm) {
-        selectedTerm = terms[0].id;
+        selectedTerm = resolveInitialTerm(terms);
         fetchSchedule();
       }
     } catch (e) {
@@ -424,11 +451,11 @@
         <select 
           id="matrix-term-select"
           bind:value={selectedTerm} 
-          onchange={fetchSchedule}
+          onchange={handleTermChange}
           class="w-full p-2 bg-[#faf8f5] border border-[#e5e0d8] rounded-lg text-xs font-semibold text-[#161e2e] outline-hidden focus:ring-1 focus:ring-[#002d72] transition-colors dark:bg-[#0a0e1a] dark:border-[#1e293b] dark:text-slate-200 cursor-pointer font-mono"
         >
           {#each terms as term}
-            <option value={term.id}>{term.id}</option>
+            <option value={term.id}>{term.id}{term.is_current ? " (Current)" : ""}</option>
           {/each}
         </select>
       </div>

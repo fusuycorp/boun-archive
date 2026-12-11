@@ -46,6 +46,8 @@ from .semantic import (
     generate_void_description,
     instructor_to_json_ld,
     instructor_to_turtle,
+    resolve_current_term_id,
+    resolve_term_date_range,
 )
 from .sync import (
     apply_deltas_batch,
@@ -1387,7 +1389,17 @@ def get_instructor_legacy(instructor_id: int, db: Session = Depends(database.get
 @cache(expire=300)
 def get_terms(db: Session = Depends(database.get_db)):
     terms = db.query(models.Term).order_by(models.Term.id.desc()).all()
-    return [schemas.Term.model_validate(t).model_dump() for t in terms]
+    current_term_id = resolve_current_term_id([t.id for t in terms])
+    payload = []
+    for t in terms:
+        item = schemas.Term.model_validate(t).model_dump()
+        bounds = resolve_term_date_range(t.id)
+        if bounds is not None:
+            item["start_date"] = bounds[0].isoformat()
+            item["end_date"] = bounds[1].isoformat()
+        item["is_current"] = t.id == current_term_id
+        payload.append(item)
+    return payload
 
 @app.get("/v1/departments")
 @cache(expire=300)

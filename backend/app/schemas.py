@@ -11,6 +11,9 @@ class TermBase(BaseModel):
     semester_num: int
 
 class Term(TermBase):
+    start_date: str | None = None
+    end_date: str | None = None
+    is_current: bool = False
     model_config = ConfigDict(from_attributes=True)
 
 class DepartmentBase(BaseModel):

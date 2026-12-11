@@ -25,3 +25,5 @@
 
 ## KNOWN DEBT (open only — one line per item, delete when done)
 <!-- Deliberate gaps: - accepted <what> <- <why> -> <trigger> -->
+
+- static OFFICIAL_TERM_BOUNDS table <- exact dates end at 2026-2027-3 -> update annually from academiccalendar.bogazici.edu.tr or scrape into terms table before Fall 2027

@@ -1,9 +1,14 @@
 import re
 import urllib.parse
-from datetime import UTC, datetime
+from collections.abc import Sequence
+from datetime import UTC, date, datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from .sync import normalize_session_type
+
+ISTANBUL_TZ = ZoneInfo("Europe/Istanbul")
+_TERM_ID_RE = re.compile(r"^(\d{4})(?:-(\d{4}))?-([123])$")
 
 DAY_ICAL_MAP = {
     "M": "MO",
@@ -225,6 +230,7 @@ def _sanitize_ical_uid(raw: str) -> str:
 
 # Exact official semester start ("Classes begin") and end ("Classes end" / "Last day of classes")
 # sourced from https://academiccalendar.bogazici.edu.tr (akademiktakvim.bogazici.edu.tr)
+# mimodept: static OFFICIAL_TERM_BOUNDS table <- exact dates end at 2026-2027-3 -> update annually from academiccalendar.bogazici.edu.tr or scrape into terms table before Fall 2027
 OFFICIAL_TERM_BOUNDS: dict[str, tuple[tuple[int, int, int], str]] = {
     "2014-2015-1": ((2014, 9, 22), "20141224T235959Z"),
     "2014-2015-2": ((2015, 2, 9), "20150513T235959Z"),
@@ -267,32 +273,70 @@ OFFICIAL_TERM_BOUNDS: dict[str, tuple[tuple[int, int, int], str]] = {
     "2026-2027-3": ((2027, 6, 30), "20270810T235959Z"),
 }
 
+def resolve_term_date_range(term_id: str | None) -> tuple[date, date] | None:
+    """Resolve `(start_date, end_date)` for a term ID, or `None` if unparseable."""
+    if not term_id:
+        return None
+    clean = term_id.strip().replace("/", "-")
+    if clean in OFFICIAL_TERM_BOUNDS:
+        (yr, mo, dy), until_utc = OFFICIAL_TERM_BOUNDS[clean]
+        end_date = date(int(until_utc[0:4]), int(until_utc[4:6]), int(until_utc[6:8]))
+        return (date(yr, mo, dy), end_date)
+
+    match = _TERM_ID_RE.fullmatch(clean)
+    if not match:
+        return None
+    start_yr = int(match.group(1))
+    second_yr = int(match.group(2)) if match.group(2) else None
+    sem = int(match.group(3))
+    cal_yr = second_yr if (second_yr is not None and sem >= 2) else start_yr
+
+    if sem == 2:
+        anchor = date(cal_yr, 2, 9)
+        monday = 9 + ((0 - anchor.weekday()) % 7)
+        return (date(cal_yr, 2, monday), date(cal_yr, 5, 15))
+    if sem == 3:
+        anchor = date(cal_yr, 6, 22)
+        monday = 22 + ((0 - anchor.weekday()) % 7)
+        return (date(cal_yr, 6, monday), date(cal_yr, 8, 12))
+    anchor = date(start_yr, 9, 18)
+    monday = 18 + ((0 - anchor.weekday()) % 7)
+    return (date(start_yr, 9, monday), date(start_yr, 12, 20))
+
+
+def resolve_current_term_id(
+    term_ids: Sequence[str],
+    today: date | None = None,
+) -> str | None:
+    """Pick the active term in Europe/Istanbul; during breaks, prefer the next upcoming term."""
+    if not term_ids:
+        return None
+    ref_date = today or datetime.now(ISTANBUL_TZ).date()
+    dated = [
+        (tid, bounds[0], bounds[1])
+        for tid in term_ids
+        if (bounds := resolve_term_date_range(tid)) is not None
+    ]
+    if not dated:
+        return term_ids[0]
+
+    in_session = [entry for entry in dated if entry[1] <= ref_date <= entry[2]]
+    if in_session:
+        return max(in_session, key=lambda item: item[1])[0]
+
+    upcoming = [entry for entry in dated if entry[1] > ref_date]
+    if upcoming:
+        return min(upcoming, key=lambda item: item[1])[0]
+
+    return max(dated, key=lambda item: item[2])[0]
+
+
 def _resolve_semester_bounds(term_id: str | None) -> tuple[tuple[int, int, int], str]:
     # Returns ((start_year, start_month, start_day), until_utc)
-    if term_id:
-        clean = term_id.strip().replace("/", "-")
-        if clean in OFFICIAL_TERM_BOUNDS:
-            return OFFICIAL_TERM_BOUNDS[clean]
-        parts = clean.split("-")
-        try:
-            start_yr = int(parts[0])
-            sem = int(parts[-1]) if len(parts) >= 2 else 1
-            from datetime import date
-            if sem == 2:
-                d = date(start_yr + 1 if len(parts) > 2 else start_yr, 2, 9)
-                monday = 9 + ((0 - d.weekday()) % 7)
-                yr = d.year
-                return ((yr, 2, monday), f"{yr}0515T235959Z")
-            if sem == 3:
-                d = date(start_yr + 1 if len(parts) > 2 else start_yr, 6, 22)
-                monday = 22 + ((0 - d.weekday()) % 7)
-                yr = d.year
-                return ((yr, 6, monday), f"{yr}0812T235959Z")
-            d = date(start_yr, 9, 18)
-            monday = 18 + ((0 - d.weekday()) % 7)
-            return ((start_yr, 9, monday), f"{start_yr}1220T235959Z")
-        except Exception:
-            pass
+    bounds = resolve_term_date_range(term_id)
+    if bounds is not None:
+        start_d, end_d = bounds
+        return ((start_d.year, start_d.month, start_d.day), f"{end_d:%Y%m%d}T235959Z")
     return OFFICIAL_TERM_BOUNDS["2026-2027-1"]
 
 def generate_course_schedule_ics(
