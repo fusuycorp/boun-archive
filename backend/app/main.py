@@ -56,6 +56,7 @@ from .sync import (
     normalize_code_compact,
     normalize_section,
     record_scrape_summary,
+    repair_desc_url_query,
     verify_webhook_signature,
     wait_meili_tasks,
 )
@@ -1227,7 +1228,7 @@ def get_course_syllabus_text(course_id: int, db: Session = Depends(database.get_
         section=course.section,
         has_syllabus=bool(course.has_syllabus),
         syllabus_url=course.syllabus_url,
-        desc_url=course.desc_url,
+        desc_url=repair_desc_url_query(course.desc_url),
         syllabus_text=course.syllabus_text or "",
     ).model_dump()
 
@@ -1390,6 +1391,24 @@ def get_instructor_legacy(instructor_id: int, db: Session = Depends(database.get
 def get_terms(db: Session = Depends(database.get_db)):
     terms = db.query(models.Term).order_by(models.Term.id.desc()).all()
     current_term_id = resolve_current_term_id([t.id for t in terms])
+    slot_rows = (
+        db.query(
+            models.Course.term_id,
+            func.count(models.CourseSlot.room_id).label("assigned_room_slots"),
+        )
+        .join(models.CourseSlot, models.CourseSlot.course_id == models.Course.id)
+        .filter(
+            models.CourseSlot.day_code.isnot(None),
+            func.trim(models.CourseSlot.day_code) != "",
+            models.CourseSlot.slot_hour.isnot(None),
+        )
+        .group_by(models.Course.term_id)
+        .all()
+    )
+    slot_flags = {
+        row.term_id: (True, bool(row.assigned_room_slots and row.assigned_room_slots > 0))
+        for row in slot_rows
+    }
     payload = []
     for t in terms:
         item = schemas.Term.model_validate(t).model_dump()
@@ -1398,6 +1417,9 @@ def get_terms(db: Session = Depends(database.get_db)):
             item["start_date"] = bounds[0].isoformat()
             item["end_date"] = bounds[1].isoformat()
         item["is_current"] = t.id == current_term_id
+        has_slots, has_rooms = slot_flags.get(t.id, (False, False))
+        item["has_schedule_slots"] = has_slots
+        item["has_assigned_rooms"] = has_rooms
         payload.append(item)
     return payload
 
@@ -1519,7 +1541,7 @@ def get_course_history(course_code: str, request: Request = None, db: Session = 
             "delivery_method": c.delivery_method,
             "has_syllabus": bool(c.has_syllabus),
             "syllabus_url": c.syllabus_url,
-            "desc_url": c.desc_url,
+            "desc_url": repair_desc_url_query(c.desc_url),
             "slots": [
                 {
                     "day": s.day_code,
@@ -1555,31 +1577,39 @@ def get_course_history(course_code: str, request: Request = None, db: Session = 
 
 @app.get("/v1/courses/{course_code}/schedule.ics")
 @cache(expire=3600)
-def get_course_schedule_ics_feed(course_code: str, db: Session = Depends(database.get_db)):
+def get_course_schedule_ics_feed(
+    course_code: str,
+    term: str | None = Query(None),
+    db: Session = Depends(database.get_db),
+):
     clean_code = " ".join(course_code.strip().split())
     if not clean_code:
         raise HTTPException(status_code=404, detail="Course schedule not found")
-    
-    courses = db.query(models.Course).options(
-        defer(models.Course.syllabus_text),
-        joinedload(models.Course.instructor),
-        selectinload(models.Course.slots).joinedload(models.CourseSlot.room)
-    ).filter(
-        models.Course.course_code == clean_code.upper()
-    ).order_by(models.Course.term_id.desc(), models.Course.section.asc()).limit(1000).all()
-    
-    if not courses:
-        no_spaces = clean_code.replace(" ", "").upper()
-        courses = db.query(models.Course).options(
+
+    resolved_term = _resolve_existing_term_id(db, term.strip()) if term and term.strip() else None
+
+    def _query_courses(filter_expr):
+        q = db.query(models.Course).options(
             defer(models.Course.syllabus_text),
             joinedload(models.Course.instructor),
-            selectinload(models.Course.slots).joinedload(models.CourseSlot.room)
-        ).filter(
-            func.upper(func.replace(models.Course.course_code, ' ', '')) == no_spaces
-        ).order_by(models.Course.term_id.desc(), models.Course.section.asc()).limit(1000).all()
-        
+            selectinload(models.Course.slots).joinedload(models.CourseSlot.room),
+        ).filter(filter_expr)
+        if resolved_term:
+            q = q.filter(models.Course.term_id == resolved_term)
+        return q.order_by(models.Course.term_id.desc(), models.Course.section.asc()).limit(1000).all()
+
+    courses = _query_courses(models.Course.course_code == clean_code.upper())
+    if not courses:
+        no_spaces = clean_code.replace(" ", "").upper()
+        courses = _query_courses(func.upper(func.replace(models.Course.course_code, " ", "")) == no_spaces)
+
     if not courses:
         raise HTTPException(status_code=404, detail="Course schedule not found")
+
+    current_term_id = None
+    if not resolved_term:
+        all_term_ids = [r[0] for r in db.query(models.Term.id).order_by(models.Term.id.desc()).all()]
+        current_term_id = resolve_current_term_id(all_term_ids)
 
     history = []
     for c in courses:
@@ -1604,7 +1634,12 @@ def get_course_schedule_ics_feed(course_code: str, db: Session = Depends(databas
             ]
         })
     history.sort(key=lambda x: x['term_id'], reverse=True)
-    ics_text = generate_course_schedule_ics(clean_code, history)
+    ics_text = generate_course_schedule_ics(
+        clean_code,
+        history,
+        target_term=resolved_term,
+        current_term_id=current_term_id,
+    )
     safe_filename = clean_code.replace(" ", "_")
     return Response(
         content=ics_text,

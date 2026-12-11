@@ -18,7 +18,7 @@
   } from "lucide-svelte";
   import { API_BASE } from "$lib/config";
   import { fetchJsonCached } from "$lib/cache";
-  import { exportToCSV } from "$lib/utils";
+  import { exportToCSV, matchRequestedTerm, selectDefaultTerm } from "$lib/utils";
   import { resolveRoomLocation } from "$lib/campus";
   import { normalizeSessionKind, SESSION_KIND_META } from "$lib/slots";
   import type { Term, GhostScheduleItem, FacetDistribution } from "$lib/types";
@@ -279,20 +279,11 @@
     fetchSchedule();
   }
 
-  function matchRequestedTerm(availableTerms: Term[], rawTerm: string | null): string | null {
-    const requested = rawTerm?.trim();
-    if (!requested) return null;
-    const exact = availableTerms.find((t) => t.id === requested);
-    if (exact) return exact.id;
-    const normalized = requested.replace(/\//g, "-");
-    return availableTerms.find((t) => t.id.replace(/\//g, "-") === normalized)?.id ?? null;
-  }
-
   function resolveInitialTerm(availableTerms: Term[]): string {
     if (availableTerms.length === 0) return "";
     const fromUrl = matchRequestedTerm(availableTerms, page.url.searchParams.get("term"));
     if (fromUrl) return fromUrl;
-    return availableTerms.find((t) => t.is_current)?.id ?? availableTerms[0].id;
+    return selectDefaultTerm(availableTerms, "rooms");
   }
 
   function handleTermChange() {
@@ -488,9 +479,9 @@
           bind:value={selectedBuilding} 
           class="w-full p-2 bg-[#faf8f5] border border-[#e5e0d8] rounded-lg text-xs font-semibold text-[#161e2e] outline-hidden focus:ring-1 focus:ring-[#002d72] transition-colors dark:bg-[#0a0e1a] dark:border-[#1e293b] dark:text-slate-200 cursor-pointer font-mono"
         >
-          <option value="">All Buildings ({availableBuildings.reduce((acc, b) => acc + b.count, 0)})</option>
+          <option value="">All Buildings ({availableBuildings.length})</option>
           {#each availableBuildings as b}
-            <option value={b.name}>{b.name} ({b.count} rooms)</option>
+            <option value={b.name}>{b.name} ({b.count} {b.count === 1 ? "room" : "rooms"})</option>
           {/each}
         </select>
       </div>
@@ -605,15 +596,15 @@
     <!-- Schedule Availability & Search Filter Row -->
     <div class="grid grid-cols-1 md:grid-cols-12 gap-3 pt-2 border-t border-[#e5e0d8]/60 dark:border-[#1e293b]/60 items-center">
       <!-- Availability / Occupancy Mode Buttons -->
-      <div class="md:col-span-5 flex flex-col space-y-1">
+      <div class="md:col-span-6 flex flex-col space-y-1">
         <span class="font-mono text-[10px] font-bold text-[#525f7f] dark:text-slate-400 uppercase tracking-wider">
           Classroom Schedule Availability
         </span>
-        <div class="grid grid-cols-2 sm:grid-cols-4 gap-1 bg-[#faf8f5] dark:bg-[#0a0e1a] p-1 rounded-lg border border-[#e5e0d8] dark:border-[#1e293b] font-mono text-xs">
+        <div class="flex flex-wrap sm:flex-nowrap items-center gap-1 bg-[#faf8f5] dark:bg-[#0a0e1a] p-1 rounded-lg border border-[#e5e0d8] dark:border-[#1e293b] font-mono text-xs">
           <button 
             type="button"
             onclick={() => availabilityFilter = "all"}
-            class="py-1 rounded text-center font-medium transition-colors cursor-pointer {
+            class="flex-1 min-w-[56px] px-2 py-1 rounded text-center font-medium whitespace-nowrap transition-colors cursor-pointer {
               availabilityFilter === 'all' 
                 ? 'bg-[#002d72] text-white dark:bg-[#8cc8ea] dark:text-[#0a0e1a] font-bold shadow-2xs' 
                 : 'text-[#525f7f] dark:text-slate-400 hover:text-[#002d72]'
@@ -624,7 +615,7 @@
           <button 
             type="button"
             onclick={() => availabilityFilter = "occupied"}
-            class="py-1 rounded text-center font-medium transition-colors cursor-pointer {
+            class="flex-1 min-w-[68px] px-2 py-1 rounded text-center font-medium whitespace-nowrap transition-colors cursor-pointer {
               availabilityFilter === 'occupied' 
                 ? 'bg-[#002d72] text-white dark:bg-[#8cc8ea] dark:text-[#0a0e1a] font-bold shadow-2xs' 
                 : 'text-[#525f7f] dark:text-slate-400 hover:text-[#002d72]'
@@ -635,14 +626,14 @@
           <button 
             type="button"
             onclick={() => availabilityFilter = "free"}
-            class="py-1 rounded text-center font-medium transition-colors cursor-pointer flex items-center justify-center gap-1 {
+            class="flex-1 min-w-[64px] px-2 py-1 rounded text-center font-medium whitespace-nowrap transition-colors cursor-pointer flex items-center justify-center gap-1 {
               availabilityFilter === 'free' 
                 ? 'bg-emerald-600 text-white font-bold shadow-2xs' 
                 : 'text-emerald-700 dark:text-emerald-400 hover:bg-emerald-500/10'
             }"
             title="Show available / empty classrooms for study sessions"
           >
-            <Sparkles size={11} />
+            <Sparkles size={11} class="shrink-0" />
             <span>Free</span>
           </button>
           <button 
@@ -650,14 +641,14 @@
             onclick={() => availabilityFilter = "conflicts"}
             title="{conflictCount} room {conflictCount === 1 ? 'conflict' : 'conflicts'} on {dayLabels[activeDay]}"
             aria-label="Filter {conflictCount} room {conflictCount === 1 ? 'conflict' : 'conflicts'} on {dayLabels[activeDay]}"
-            class="py-1 px-1 rounded text-center font-medium transition-colors cursor-pointer flex items-center justify-center gap-1 text-[11px] {
+            class="flex-auto sm:flex-none shrink-0 py-1 px-2.5 rounded text-center font-medium whitespace-nowrap transition-colors cursor-pointer flex items-center justify-center gap-1 text-[11px] {
               availabilityFilter === 'conflicts' 
                 ? 'bg-amber-600 text-white font-bold shadow-2xs' 
                 : 'text-amber-800 dark:text-amber-400 hover:bg-amber-500/10'
             }"
           >
             <AlertTriangle size={11} class="shrink-0" />
-            <span class="truncate">Conflicts ({conflictCount})</span>
+            <span class="whitespace-nowrap">Conflicts ({conflictCount})</span>
           </button>
         </div>
       </div>
@@ -680,7 +671,7 @@
       </div>
 
       <!-- Room Search Input -->
-      <div class="md:col-span-4 flex flex-col space-y-1">
+      <div class="md:col-span-3 flex flex-col space-y-1">
         <label for="room-search" class="font-mono text-[10px] font-bold text-[#525f7f] dark:text-slate-400 uppercase tracking-wider">
           Room Name Search
         </label>
@@ -784,7 +775,7 @@
     <div class="bg-white rounded-xl border border-[#e5e0d8] shadow-2xs overflow-hidden dark:bg-[#121827] dark:border-[#1e293b]">
       <div class="p-3 bg-[#faf8f5] dark:bg-[#0f172a] border-b border-[#e5e0d8] dark:border-[#1e293b] flex items-center justify-between text-xs text-[#525f7f] dark:text-slate-400">
         <span class="font-mono">
-          Showing <strong>{totalVisibleRooms}</strong> classrooms across <strong>{campusGroups.length}</strong> campuses & <strong>{buildingGroups.length}</strong> buildings
+          Showing <strong>{totalVisibleRooms}</strong> {totalVisibleRooms === 1 ? "classroom" : "classrooms"} across <strong>{campusGroups.length}</strong> {campusGroups.length === 1 ? "campus" : "campuses"} & <strong>{buildingGroups.length}</strong> {buildingGroups.length === 1 ? "building" : "buildings"}
         </span>
         {#if selectedHour !== null}
           <span class="font-mono px-2 py-0.5 rounded bg-[#002d72]/10 text-[#002d72] dark:bg-[#8cc8ea]/15 dark:text-[#8cc8ea]">
@@ -794,7 +785,7 @@
       </div>
 
       <div class="overflow-x-auto custom-scrollbar" role="region" aria-labelledby="classroom-matrix-caption">
-        <table class="w-full border-collapse min-w-[950px]">
+        <table class="w-max min-w-full border-collapse">
           <caption id="classroom-matrix-caption" class="sr-only">Classroom occupancy matrix across Boğaziçi campuses</caption>
           <thead>
             <tr class="bg-[#f3efe6]/90 border-b border-[#e5e0d8] dark:bg-[#0a0e1a] dark:border-[#1e293b] sticky top-0 z-20">
@@ -802,7 +793,7 @@
                 Room / Hour
               </th>
               {#each hours as hour (hour)}
-                <th scope="col" class="p-2.5 text-center font-mono text-[11px] font-bold uppercase min-w-[75px] sm:min-w-[95px] {
+                <th scope="col" class="p-2.5 text-center font-mono text-[11px] font-bold uppercase min-w-[78px] sm:min-w-[96px] {
                   selectedHour === hour 
                     ? 'bg-[#002d72]/15 text-[#002d72] dark:bg-[#8cc8ea]/20 dark:text-[#8cc8ea]' 
                     : 'text-[#525f7f] dark:text-slate-400'
@@ -817,16 +808,14 @@
             <tbody class={cIdx > 0 ? "deferred-campus-section" : undefined}>
               <!-- Campus Section Header Row -->
               <tr class="bg-[#002d72] text-white dark:bg-[#1a2333] border-t-2 border-b border-[#002d72] dark:border-[#2b3a51]">
-                <td colspan={15} class="py-2.5 px-3 sticky left-0 z-16 bg-[#002d72] dark:bg-[#1a2333]">
-                  <div class="flex items-center justify-between">
-                    <div class="flex items-center space-x-2">
-                      <span class="font-mono text-xs font-bold uppercase tracking-wider text-white dark:text-[#8cc8ea]">
-                        {CAMPUS_DISPLAY_LABELS[cGroup.campus] ?? `${cGroup.campus} Kampüs`}
-                      </span>
-                      <span class="font-mono text-[10px] text-white/80 dark:text-slate-300">
-                        ({cGroup.buildings.length} {cGroup.buildings.length === 1 ? 'building' : 'buildings'}, {cGroup.totalRooms} rooms)
-                      </span>
-                    </div>
+                <td colspan={15} class="py-2.5 px-3 bg-[#002d72] dark:bg-[#1a2333]">
+                  <div class="sticky left-3 inline-flex items-center space-x-2">
+                    <span class="font-mono text-xs font-bold uppercase tracking-wider text-white dark:text-[#8cc8ea]">
+                      {CAMPUS_DISPLAY_LABELS[cGroup.campus] ?? `${cGroup.campus} Kampüs`}
+                    </span>
+                    <span class="font-mono text-[10px] text-white/80 dark:text-slate-300">
+                      ({cGroup.buildings.length} {cGroup.buildings.length === 1 ? 'building' : 'buildings'}, {cGroup.totalRooms} {cGroup.totalRooms === 1 ? 'room' : 'rooms'})
+                    </span>
                   </div>
                 </td>
               </tr>
@@ -835,8 +824,8 @@
               {#each cGroup.buildings as group (`${cGroup.campus}:${group.building}`)}
                 <!-- Building Row Header -->
                 <tr class="bg-[#ede8dc]/85 border-y border-[#dfd9cc] dark:bg-[#0d1322] dark:border-[#1e293b]/80">
-                  <td colspan={15} class="py-2 px-3 sticky left-0 z-15 bg-[#ede8dc] dark:bg-[#0d1322]">
-                    <div class="flex items-center space-x-2 flex-wrap gap-y-1">
+                  <td colspan={15} class="py-2 px-3 bg-[#ede8dc] dark:bg-[#0d1322]">
+                    <div class="sticky left-3 inline-flex items-center space-x-2 flex-wrap gap-y-1">
                       <Building2 size={13} class="text-[#002d72] dark:text-[#8cc8ea] shrink-0" />
                       <span class="font-mono text-xs font-bold text-[#002d72] dark:text-[#8cc8ea] uppercase tracking-wide">{group.building}</span>
                       <span class="font-mono text-[10px] text-[#525f7f] dark:text-slate-400 font-semibold">({group.rooms.length} {group.rooms.length === 1 ? 'room' : 'rooms'})</span>
@@ -847,8 +836,11 @@
                 <!-- Room Rows within this Building -->
                 {#each group.rooms as room (`${cGroup.campus}:${group.building}:${room}`)}
                   <tr class="border-b border-[#e5e0d8] hover:bg-[#f3efe6]/40 transition-colors dark:border-[#1e293b] dark:hover:bg-slate-800/40">
-                    <td class="p-3 text-xs font-mono font-bold text-[#161e2e] dark:text-slate-200 border-r border-[#e5e0d8] dark:border-[#1e293b] bg-[#f3efe6]/80 dark:bg-[#0a0e1a] sticky left-0 z-10 truncate max-w-[140px] sm:max-w-none shadow-2xs">
-                      <div class="flex flex-col">
+                    <td
+                      title="{room} · {group.building} · {cGroup.campus}"
+                      class="p-3 text-xs font-mono font-bold text-[#161e2e] dark:text-slate-200 border-r border-[#e5e0d8] dark:border-[#1e293b] bg-[#f3efe6] dark:bg-[#0a0e1a] sticky left-0 z-10 max-w-[140px] sm:max-w-[208px] shadow-2xs"
+                    >
+                      <div class="flex flex-col min-w-0">
                         <span class="truncate">{room}</span>
                         <span class="text-[9px] font-normal text-[#525f7f] dark:text-slate-400 truncate">{group.building}</span>
                       </div>

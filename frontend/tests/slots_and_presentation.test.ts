@@ -20,8 +20,15 @@ import {
   normalizeCourseCodeChip,
   normalizeCourseCodeList,
   parseUtcTimestamp,
-  type CourseHistoryItem
+  type CourseHistoryItem,
+  type Term
 } from "../src/lib/types";
+import {
+  formatUtcTimestamp,
+  matchRequestedTerm,
+  sanitizeObikasUrl,
+  selectDefaultTerm
+} from "../src/lib/utils";
 
 const mockModule = (mock as unknown as { module: (id: string, factory: () => unknown) => void }).module;
 
@@ -549,5 +556,104 @@ describe("Quota Presentation, UTC Freshness, Course Code Normalization & SSR URL
       }) as typeof fetch
     });
     expect(capturedUrl).toBe("http://backend:8000/v1/courses/history/CMPE%20150");
+  });
+});
+
+describe("Default Term Rollover, OBIKAS URL Sanitization & Timestamp Formatting", () => {
+  it("avoids future stub terms and selects the current active term when it has data", () => {
+    const terms: Term[] = [
+      { id: "2026/2027-3", academic_year: "2026/2027", semester_num: 3, is_current: false, has_schedule_slots: true, has_assigned_rooms: true },
+      { id: "2026/2027-2", academic_year: "2026/2027", semester_num: 2, is_current: false, has_schedule_slots: false, has_assigned_rooms: false },
+      { id: "2026/2027-1", academic_year: "2026/2027", semester_num: 1, is_current: true, has_schedule_slots: true, has_assigned_rooms: true }
+    ];
+
+    expect(selectDefaultTerm(terms, "schedule")).toBe("2026/2027-1");
+    expect(selectDefaultTerm(terms, "rooms")).toBe("2026/2027-1");
+  });
+
+  it("rolls back to the most recent populated term when is_current rolls to an empty 0-slot term", () => {
+    const terms: Term[] = [
+      { id: "2026/2027-3", academic_year: "2026/2027", semester_num: 3, is_current: false, has_schedule_slots: true, has_assigned_rooms: true },
+      { id: "2026/2027-2", academic_year: "2026/2027", semester_num: 2, is_current: true, has_schedule_slots: false, has_assigned_rooms: false },
+      { id: "2026/2027-1", academic_year: "2026/2027", semester_num: 1, is_current: false, has_schedule_slots: true, has_assigned_rooms: true }
+    ];
+
+    expect(selectDefaultTerm(terms, "schedule")).toBe("2026/2027-1");
+    expect(selectDefaultTerm(terms, "rooms")).toBe("2026/2027-1");
+  });
+
+  it("distinguishes has_schedule_slots from has_assigned_rooms between Weekly Planner and Classroom Matrix", () => {
+    const terms: Term[] = [
+      { id: "2026/2027-2", academic_year: "2026/2027", semester_num: 2, is_current: true, has_schedule_slots: true, has_assigned_rooms: false },
+      { id: "2026/2027-1", academic_year: "2026/2027", semester_num: 1, is_current: false, has_schedule_slots: true, has_assigned_rooms: true }
+    ];
+
+    expect(selectDefaultTerm(terms, "schedule")).toBe("2026/2027-2");
+    expect(selectDefaultTerm(terms, "rooms")).toBe("2026/2027-1");
+  });
+
+  it("handles legacy terms without availability flags, all-empty fallback, and empty arrays", () => {
+    const legacyTerms: Term[] = [
+      { id: "2026/2027-3", academic_year: "2026/2027", semester_num: 3 },
+      { id: "2026/2027-1", academic_year: "2026/2027", semester_num: 1, is_current: true }
+    ];
+    expect(selectDefaultTerm(legacyTerms, "schedule")).toBe("2026/2027-1");
+    expect(selectDefaultTerm(legacyTerms, "rooms")).toBe("2026/2027-1");
+
+    const allEmpty: Term[] = [
+      { id: "2026/2027-3", academic_year: "2026/2027", semester_num: 3, is_current: false, has_schedule_slots: false, has_assigned_rooms: false },
+      { id: "2026/2027-2", academic_year: "2026/2027", semester_num: 2, is_current: true, has_schedule_slots: false, has_assigned_rooms: false }
+    ];
+    expect(selectDefaultTerm(allEmpty, "schedule")).toBe("2026/2027-2");
+    expect(selectDefaultTerm(allEmpty, "rooms")).toBe("2026/2027-2");
+
+    const noCurrent: Term[] = [
+      { id: "2026/2027-2", academic_year: "2026/2027", semester_num: 2, has_schedule_slots: false },
+      { id: "2026/2027-1", academic_year: "2026/2027", semester_num: 1, has_schedule_slots: true }
+    ];
+    expect(selectDefaultTerm(noCurrent, "schedule")).toBe("2026/2027-1");
+    expect(selectDefaultTerm([], "schedule")).toBe("");
+  });
+
+  it("matches explicit ?term= requests across slash and hyphen variants", () => {
+    const terms: Term[] = [
+      { id: "2026/2027-2", academic_year: "2026/2027", semester_num: 2 },
+      { id: "2026/2027-1", academic_year: "2026/2027", semester_num: 1 }
+    ];
+    expect(matchRequestedTerm(terms, "2026/2027-1")).toBe("2026/2027-1");
+    expect(matchRequestedTerm(terms, " 2026-2027-1 ")).toBe("2026/2027-1");
+    expect(matchRequestedTerm(terms, "2020/2021-1")).toBeNull();
+    expect(matchRequestedTerm(terms, null)).toBeNull();
+  });
+
+  it("repairs corrupted OBIKAS section query tokens and blocks unsafe URL protocols", () => {
+    expect(
+      sanitizeObikasUrl("https://registration.bogazici.edu.tr/scripts/coursedescription.asp?course=CMPE150§ion=01")
+    ).toBe("https://registration.bogazici.edu.tr/scripts/coursedescription.asp?course=CMPE150&section=01");
+
+    expect(
+      sanitizeObikasUrl("https://registration.bogazici.edu.tr/scripts/coursedescription.asp?course=CMPE150%C2%A7ion=02")
+    ).toBe("https://registration.bogazici.edu.tr/scripts/coursedescription.asp?course=CMPE150&section=02");
+
+    expect(
+      sanitizeObikasUrl("https://registration.bogazici.edu.tr/scripts/coursedescription.asp?course=CMPE150%c2%a7ion=03")
+    ).toBe("https://registration.bogazici.edu.tr/scripts/coursedescription.asp?course=CMPE150&section=03");
+
+    expect(
+      sanitizeObikasUrl("https://registration.bogazici.edu.tr/scripts/coursedescription.asp?course=CMPE150%A7ion=04")
+    ).toBe("https://registration.bogazici.edu.tr/scripts/coursedescription.asp?course=CMPE150&section=04");
+
+    expect(sanitizeObikasUrl("javascript:alert(1)")).toBeNull();
+    expect(sanitizeObikasUrl("data:text/html,<script>alert(1)</script>")).toBeNull();
+    expect(sanitizeObikasUrl("not-a-url")).toBeNull();
+    expect(sanitizeObikasUrl(null)).toBeNull();
+  });
+
+  it("formats microsecond ISO and UTC timestamps into deterministic human-readable labels", () => {
+    expect(formatUtcTimestamp("2026-12-10T13:00:17.344983+00:00")).toBe("Dec 10, 2026, 13:00 UTC");
+    expect(formatUtcTimestamp("2026-12-10T16:00:00+03:00")).toBe("Dec 10, 2026, 13:00 UTC");
+    expect(formatUtcTimestamp("2026-12-10 09:05:12")).toBe("Dec 10, 2026, 09:05 UTC");
+    expect(formatUtcTimestamp("unparseable-raw")).toBe("unparseable-raw");
+    expect(formatUtcTimestamp(null)).toBe("");
   });
 });

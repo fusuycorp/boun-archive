@@ -18,7 +18,7 @@
     Globe
   } from "lucide-svelte";
   import { API_BASE } from "$lib/config";
-  import { formatSlotTime } from "$lib/utils";
+  import { formatSlotTime, formatUtcTimestamp, sanitizeObikasUrl } from "$lib/utils";
   import { generateCourseJsonLd, serializeJsonLd } from "$lib/semantic";
   import { generateICS, downloadICS } from "$lib/ical";
   import {
@@ -65,10 +65,18 @@
   const quotas = $derived(activeOverride ? activeOverride.quotas : (data.quotas ?? []));
   const catalog = $derived(activeOverride ? activeOverride.catalog : (data.catalog ?? null));
   const error = $derived(activeOverride ? activeOverride.error : (data.error ?? null));
+  const hasEnCatalog = $derived(Boolean(catalog?.en_text?.trim()));
+  const hasTrCatalog = $derived(Boolean(catalog?.tr_text?.trim()));
   const catalogLang = $derived<"en" | "tr">(
-    langOverride && langOverride.code === courseCode
+    langOverride &&
+      langOverride.code === courseCode &&
+      ((langOverride.lang === "en" && hasEnCatalog) || (langOverride.lang === "tr" && hasTrCatalog))
       ? langOverride.lang
-      : (catalog?.en_text ? "en" : catalog?.tr_text ? "tr" : "en")
+      : hasEnCatalog
+        ? "en"
+        : hasTrCatalog
+          ? "tr"
+          : "en"
   );
 
   $effect(() => {
@@ -95,13 +103,7 @@
   });
 
   function safeHttpUrl(raw?: string | null): string | null {
-    if (!raw) return null;
-    try {
-      const parsed = new URL(raw);
-      return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.toString() : null;
-    } catch {
-      return null;
-    }
+    return sanitizeObikasUrl(raw);
   }
 
   function closeSyllabusModal() {
@@ -199,12 +201,12 @@
 
   const latestInfo = $derived(history.length > 0 ? history[0] : null);
   const hasCatalogContent = $derived(
-    Boolean(catalog?.found && (catalog.en_text || catalog.tr_text || catalog.canonical_text))
+    Boolean(catalog?.found && (hasEnCatalog || hasTrCatalog || catalog.canonical_text?.trim()))
   );
   const activeCatalogText = $derived(
     catalogLang === "tr"
-      ? (catalog?.tr_text || catalog?.en_text || catalog?.canonical_text || "")
-      : (catalog?.en_text || catalog?.tr_text || catalog?.canonical_text || "")
+      ? (catalog?.tr_text?.trim() || catalog?.en_text?.trim() || catalog?.canonical_text?.trim() || "")
+      : (catalog?.en_text?.trim() || catalog?.tr_text?.trim() || catalog?.canonical_text?.trim() || "")
   );
   const activeCatalogUrl = $derived(
     safeHttpUrl(catalogLang === "tr" ? (catalog?.tr_url || catalog?.en_url) : (catalog?.en_url || catalog?.tr_url))
@@ -303,17 +305,20 @@
             <div>
               <h2 class="font-serif text-base sm:text-lg font-bold text-[#002d72] dark:text-slate-100 tracking-tight">Official Catalog Description</h2>
               {#if catalog?.updated_at}
-                <p class="font-mono text-[10px] text-[#525f7f] dark:text-slate-400">Updated {catalog.updated_at}</p>
+                <p class="font-mono text-[10px] text-[#525f7f] dark:text-slate-400">
+                  Updated <time datetime={catalog.updated_at} title={catalog.updated_at}>{formatUtcTimestamp(catalog.updated_at)}</time>
+                </p>
               {/if}
             </div>
           </div>
 
           <div class="flex items-center gap-2">
-            {#if catalog?.en_text || catalog?.tr_text}
+            {#if hasEnCatalog || hasTrCatalog}
               <div class="inline-flex rounded-lg border border-[#e5e0d8] dark:border-[#1e293b] bg-[#faf8f5] dark:bg-[#0a0e1a] p-0.5 font-mono text-[11px] font-bold">
                 <button
                   type="button"
-                  disabled={!catalog?.en_text}
+                  disabled={!hasEnCatalog}
+                  aria-pressed={catalogLang === "en"}
                   onclick={() => (langOverride = { code: courseCode, lang: "en" })}
                   class="px-2.5 py-1 rounded-md transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed
                   {catalogLang === 'en' ? 'bg-[#002d72] text-white dark:bg-[#8cc8ea] dark:text-[#0a0e1a]' : 'text-[#525f7f] dark:text-slate-400 hover:text-[#161e2e] dark:hover:text-slate-200'}"
@@ -322,7 +327,8 @@
                 </button>
                 <button
                   type="button"
-                  disabled={!catalog?.tr_text}
+                  disabled={!hasTrCatalog}
+                  aria-pressed={catalogLang === "tr"}
                   onclick={() => (langOverride = { code: courseCode, lang: "tr" })}
                   class="px-2.5 py-1 rounded-md transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed
                   {catalogLang === 'tr' ? 'bg-[#002d72] text-white dark:bg-[#8cc8ea] dark:text-[#0a0e1a]' : 'text-[#525f7f] dark:text-slate-400 hover:text-[#161e2e] dark:hover:text-slate-200'}"
@@ -367,7 +373,9 @@
           </div>
           <div class="flex items-center space-x-1.5 font-mono text-[11px] font-medium text-emerald-800 dark:text-emerald-400 bg-emerald-500/10 border border-emerald-600/20 px-2.5 py-1 rounded-md w-fit">
             <Activity size={12} class="animate-pulse" />
-            <span>Updated {quotas[0].captured_at}</span>
+            <span>
+              Updated <time datetime={quotas[0].captured_at} title={quotas[0].captured_at}>{formatUtcTimestamp(quotas[0].captured_at)}</time>
+            </span>
           </div>
         </div>
 
@@ -481,7 +489,7 @@
                     <div class="w-full">
                       <p class="font-mono text-[9px] text-[#525f7f] uppercase tracking-wider">Schedule & Room</p>
                       <div class="space-y-1 mt-1 font-mono">
-                        {#each sortSlotsCanonically(section.slots, section.title || latestInfo?.title) as slot, slotIdx (`${slot.day}-${slot.hour}-${slot.session_type ?? slot.title ?? ""}-${slot.room ?? ""}-${slotIdx}`)}
+                        {#each sortSlotsCanonically(section.slots ?? [], section.title || latestInfo?.title) as slot, slotIdx (`${slot.day}-${slot.hour}-${slot.session_type ?? slot.title ?? ""}-${slot.room ?? ""}-${slotIdx}`)}
                           {@const kind = normalizeSessionKind(slot.session_type, slot.title, section.title || latestInfo?.title)}
                           {@const kindMeta = SESSION_KIND_META[kind]}
                           {@const roomName = normalizeRoomName(slot.room)}
@@ -504,6 +512,10 @@
                                   <span class="italic text-amber-700 dark:text-amber-400 font-medium">TBA</span>
                                 {/if}
                              </div>
+                          </div>
+                        {:else}
+                          <div class="inline-flex items-center px-2 py-1 rounded border border-dashed border-[#e5e0d8] dark:border-[#1e293b] bg-[#faf8f5] dark:bg-[#0a0e1a] text-[11px] text-[#525f7f] dark:text-slate-400 italic">
+                            Schedule TBA / Not yet announced
                           </div>
                         {/each}
                       </div>

@@ -1,9 +1,11 @@
 <script lang="ts">
   import { onMount, type Component } from "svelte";
+  import { page } from "$app/state";
   import { Search, Calendar, Plus, Trash2, AlertTriangle, Check, MapPin, BookOpen, Clock, RotateCcw, Download, Sparkles, Undo2 } from "lucide-svelte";
   import { API_BASE } from "$lib/config";
   import { fetchJsonCached } from "$lib/cache";
   import { generateICS, downloadICS } from "$lib/ical";
+  import { matchRequestedTerm, selectDefaultTerm } from "$lib/utils";
   import { safeParsePlannerCourses, type CoursePlannerItem } from "$lib/schemas/planner";
   import {
     buildDisabledSlotKey,
@@ -126,9 +128,11 @@
       if (data) {
         terms = data;
         if (terms.length > 0) {
+          const urlTerm = matchRequestedTerm(terms, page.url.searchParams.get("term"));
           let savedTerm: string | null = null;
           try { savedTerm = sessionStorage.getItem("planner_selected_term"); } catch {}
-          const termToSelect = (savedTerm && terms.some(t => t.id === savedTerm)) ? savedTerm : terms[0].id;
+          const matchedSaved = matchRequestedTerm(terms, savedTerm);
+          const termToSelect = urlTerm ?? matchedSaved ?? selectDefaultTerm(terms, "schedule");
           selectedTerm = termToSelect;
           loadCoursesForTerm(termToSelect);
         }
@@ -543,7 +547,7 @@
           class="w-full sm:min-w-[180px] p-2 bg-white border border-[#e5e0d8] rounded-lg text-xs sm:text-sm font-semibold text-[#161e2e] outline-none focus:ring-2 focus:ring-[#002d72]/20 focus:border-[#002d72] dark:bg-[#121827] dark:border-[#1e293b] dark:text-slate-100 shadow-2xs cursor-pointer font-mono"
         >
           {#each terms as term}
-            <option value={term.id}>{term.id}</option>
+            <option value={term.id}>{term.id}{term.is_current ? " (Current)" : ""}</option>
           {/each}
         </select>
       </div>
@@ -574,11 +578,11 @@
         <button
           type="button"
           onclick={exportScheduleICS}
-          class="flex items-center space-x-1.5 p-2 bg-white border border-[#e5e0d8] rounded-lg text-xs font-semibold text-[#002d72] hover:bg-[#f3efe6] dark:bg-[#121827] dark:border-[#1e293b] dark:text-[#8cc8ea] dark:hover:bg-slate-800 transition-colors shadow-2xs cursor-pointer h-[38px]"
+          class="flex items-center space-x-1.5 px-3 py-2 bg-white border border-[#e5e0d8] rounded-lg text-xs font-semibold text-[#002d72] hover:bg-[#f3efe6] dark:bg-[#121827] dark:border-[#1e293b] dark:text-[#8cc8ea] dark:hover:bg-slate-800 transition-colors shadow-2xs cursor-pointer h-[38px]"
           title="Export timetable to iCalendar (.ics)"
         >
           <Download size={14} />
-          <span class="hidden sm:inline">Export .ics</span>
+          <span>Export .ics</span>
         </button>
       {/if}
     </div>
@@ -653,7 +657,7 @@
                 (c.course_code.trim().toUpperCase() === course.course_code.trim().toUpperCase() &&
                   (c.section || "01").trim() === (course.section || "01").trim())
               )}
-              <button 
+              <button
                 onclick={() => toggleCourse(course)}
                 class="w-full p-2.5 border rounded-lg text-left transition-colors group cursor-pointer
                 {isAdded 
@@ -685,24 +689,15 @@
         <div class="flex items-center justify-between px-1 shrink-0">
           <h3 class="font-mono text-[10px] font-bold text-[#525f7f] dark:text-slate-400 uppercase tracking-wider">Enrolled Schedule ({myCourses.length})</h3>
           {#if myCourses.length > 0}
-            <div class="flex items-center space-x-2">
-              <button 
-                onclick={exportScheduleICS}
-                class="text-[10px] font-mono font-semibold text-[#002d72] hover:text-[#0080c9] dark:text-[#8cc8ea] dark:hover:text-sky-300 flex items-center space-x-1 transition-colors cursor-pointer"
-                title="Export enrolled courses to iCalendar (.ics)"
-              >
-                <Download size={10} />
-                <span>Export .ics</span>
-              </button>
-              <button 
-                onclick={clearAllCourses}
-                class="text-[10px] font-mono font-semibold text-[#525f7f] hover:text-rose-600 dark:hover:text-rose-400 flex items-center space-x-1 transition-colors cursor-pointer"
-                title="Clear all courses for this semester"
-              >
-                <RotateCcw size={10} />
-                <span>Clear</span>
-              </button>
-            </div>
+            <button
+              type="button"
+              onclick={clearAllCourses}
+              class="text-[10px] font-mono font-semibold text-[#525f7f] hover:text-rose-600 dark:hover:text-rose-400 flex items-center space-x-1 transition-colors cursor-pointer"
+              title="Clear all courses for this semester"
+            >
+              <RotateCcw size={10} />
+              <span>Clear</span>
+            </button>
           {/if}
         </div>
 
@@ -746,7 +741,7 @@
                 </div>
               {/if}
 
-              <button 
+              <button
                 onclick={() => removeCourse(course.id, course.course_code, course.section)}
                 class="absolute top-2 right-2 p-1 text-[#525f7f] hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded transition-colors cursor-pointer"
                 aria-label="Remove course"

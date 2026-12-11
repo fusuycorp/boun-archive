@@ -423,3 +423,151 @@ def test_system_sync_status(client, test_db):
     assert data["database"]["total_terms"] == 1
     assert data["database"]["total_departments"] == 1
     assert data["database"]["latest_term"] == "2026/2027-1"
+
+
+def test_desc_url_clobber_guard_and_section_param_normalization(test_db):
+    """DESCRIPTION_CHANGED never clobbers coursedescription.asp desc_url, and §ion= is normalized on ingest."""
+    deltas = [
+        {
+            "change_type": "added",
+            "term": "2026/2027-1",
+            "department": "MIS",
+            "course_code": "MIS 251",
+            "section": "01",
+            "timestamp": "2026-12-10T10:00:00Z",
+            "new_value": {
+                "course_name": "BUSINESS APPLICATION DEVELOPMENT",
+                "desc_url": "https://registration.bogazici.edu.tr/scripts/coursedescription.asp?course=MIS+251\u00a7ion=01&term=2026/2027-1",
+                "slots": [],
+            },
+        },
+        {
+            "change_type": "description_changed",
+            "term": "2026/2027-1",
+            "department": "MIS",
+            "course_code": "MIS 251",
+            "section": "01",
+            "timestamp": "2026-12-10T10:01:00Z",
+            "new_value": {
+                "description_link_url": "https://bogazici.edu.tr/tr/pages/lisansustu-programlari/302",
+                "en_text": "Official catalog summary for MIS 251",
+                "tr_url": "https://bogazici.edu.tr/tr/pages/lisansustu-programlari/302",
+            },
+        },
+        {
+            "change_type": "added",
+            "term": "2026/2027-1",
+            "department": "MIS",
+            "course_code": "MIS 252",
+            "section": "01",
+            "timestamp": "2026-12-10T10:02:00Z",
+            "new_value": {
+                "course_name": "NO INITIAL DESC",
+                "slots": [],
+            },
+        },
+        {
+            "change_type": "description_changed",
+            "term": "2026/2027-1",
+            "department": "MIS",
+            "course_code": "MIS 252",
+            "section": "01",
+            "timestamp": "2026-12-10T10:03:00Z",
+            "new_value": {
+                "description_link_url": "https://bogazici.edu.tr/tr/pages/lisans-programlari/302",
+            },
+        },
+    ]
+
+    apply_deltas_batch(test_db, deltas, meili_index=None)
+
+    mis251 = test_db.query(models.Course).filter(models.Course.course_code == "MIS 251").first()
+    assert mis251.desc_url == (
+        "https://registration.bogazici.edu.tr/scripts/coursedescription.asp?course=MIS+251&section=01&term=2026/2027-1"
+    )
+    cat = test_db.query(models.CourseCatalog).filter(models.CourseCatalog.course_code == "MIS 251").first()
+    assert cat is not None
+    assert cat.tr_url == "https://bogazici.edu.tr/tr/pages/lisansustu-programlari/302"
+
+    # When Course.desc_url was empty, description_link_url still populates it cleanly
+    mis252 = test_db.query(models.Course).filter(models.Course.course_code == "MIS 252").first()
+    assert mis252.desc_url == "https://bogazici.edu.tr/tr/pages/lisans-programlari/302"
+
+    # Percent-encoded %C2%A7ion= is also normalized on ingest
+    from app.sync import normalize_desc_url
+
+    assert normalize_desc_url(
+        "https://registration.bogazici.edu.tr/scripts/coursedescription.asp?course=CMPE150%C2%A7ion=01"
+    ) == "https://registration.bogazici.edu.tr/scripts/coursedescription.asp?course=CMPE150&section=01"
+
+
+def test_course_change_deduplicates_utc_timestamp_formats(test_db):
+    """Webhook (+00:00 / offset) and feed (Z) variants of the same delta produce one CourseChange row."""
+    base_event = {
+        "change_type": "modified",
+        "term": "2026/2027-1",
+        "department": "CMPE",
+        "course_code": "CMPE 150",
+        "section": "01",
+        "new_value": {"course_name": "INTRO", "slots": []},
+    }
+    apply_deltas_batch(
+        test_db,
+        [
+            {**base_event, "timestamp": "2026-12-10T12:58:01+00:00"},
+            {**base_event, "timestamp": "2026-12-10T12:58:01Z"},
+            {**base_event, "timestamp": "2026-12-10T15:58:01+03:00"},
+        ],
+        meili_index=None,
+    )
+    rows = test_db.query(models.CourseChange).filter(models.CourseChange.course_code == "CMPE 150").all()
+    assert len(rows) == 1
+    assert rows[0].timestamp == "2026-12-10T12:58:01Z"
+
+
+def test_ensure_room_strips_trailing_dots_and_rejects_punctuation_placeholders(test_db):
+    """ensure_room strips trailing dots (ATA SEM. -> ATA SEM) and rejects bare '.' placeholders."""
+    from app.sync import ensure_room
+
+    cache: dict[str, int] = {}
+    id1 = ensure_room(test_db, "ATA SEM.", cache)
+    id2 = ensure_room(test_db, "ATA SEM", cache)
+    assert id1 is not None
+    assert id1 == id2
+
+    assert ensure_room(test_db, ".", cache) is None
+    assert ensure_room(test_db, "...", cache) is None
+    assert ensure_room(test_db, "---", cache) is None
+    assert ensure_room(test_db, "TBA.", cache) is None
+
+    # Internal dots remain intact
+    id_internal = ensure_room(test_db, "G.204", cache)
+    assert id_internal is not None
+
+    # End-to-end course ingestion with MATH324.01 room="." stores NULL room_id
+    apply_deltas_batch(
+        test_db,
+        [
+            {
+                "change_type": "added",
+                "term": "2026/2027-1",
+                "department": "MATH",
+                "course_code": "MATH 324",
+                "section": "01",
+                "timestamp": "2026-12-10T13:00:00Z",
+                "new_value": {
+                    "course_name": "TOPOLOGY",
+                    "slots": [
+                        {"day": "M", "hour": 1, "room": "."},
+                        {"day": "W", "hour": 2, "room": "ATA SEM."},
+                    ],
+                },
+            }
+        ],
+        meili_index=None,
+    )
+    rooms = sorted(r.name for r in test_db.query(models.Room).all())
+    assert rooms == ["ATA SEM", "G.204"]
+    course = test_db.query(models.Course).filter(models.Course.course_code == "MATH 324").first()
+    slot_rooms = [(s.day_code, s.room.name if s.room else None) for s in course.slots]
+    assert slot_rooms == [("M", None), ("W", "ATA SEM")]

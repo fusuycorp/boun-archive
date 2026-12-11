@@ -4,7 +4,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from app.database import Base
-from app.models import Course, CourseSlot, SyncState, Term
+from app.models import Course, CourseSlot, Department, SyncState, Term
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -475,3 +475,113 @@ def test_pg_readiness_wait_gate_checks_alembic_and_seed_and_skip_flag(monkeypatc
     monkeypatch.setattr(sync_script, "_is_pg_ready", lambda eng, skip: (seen_flags.append(skip), True)[1])
     _wait_for_pg_readiness(fake_engine, timeout_seconds=1, poll_interval=0.01)
     assert seen_flags == [True]
+
+
+def test_reconcile_prunes_stale_surplus_courses():
+    """When local_count > upstream_total, reconciliation runs backfill with prune_missing=True."""
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)()
+
+    session.add(Term(id="2025/2026-3", academic_year="2025/2026", semester_num=3))
+    for code in ("AD 211", "AD 212", "PHYS 201", "PHYS 202"):
+        session.add(Course(term_id="2025/2026-3", dept_kisaadi="AD", course_code=code, section="01", title=code))
+    session.commit()
+
+    client = MagicMock(spec=ScraperClient)
+    upstream_catalog = _make_course_payloads("2025/2026-3", "AD", ["AD 211", "AD 212"])
+    client.get.side_effect = lambda path, params=None: (
+        ["2025/2026-3"] if path == "terms" else
+        [{"term": "2025/2026-3", "status": "completed", "total_courses": 2, "started_at": "2026-12-10T00:00:00Z"}]
+        if path == "feeds/runs" else upstream_catalog
+    )
+
+    synced = sync_terms_and_new_offerings(session, client)
+    assert synced == 2
+    remaining = sorted(c.course_code for c in session.query(Course).filter(Course.term_id == "2025/2026-3").all())
+    assert remaining == ["AD 211", "AD 212"]
+
+
+def test_reconcile_self_heals_corrupted_slots_and_fractional_ects():
+    """Corrupted/empty placeholder slots trigger reconciliation even if term_reconciled matches, updating fractional ECTS."""
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)()
+
+    run_ts = "2026-09-23T00:00:00Z"
+    session.add(Term(id="2025/2026-2", academic_year="2025/2026", semester_num=2))
+    session.add(SyncState(feed_name="term_reconciled:2025/2026-2", last_cursor=run_ts))
+    c = Course(
+        term_id="2025/2026-2",
+        dept_kisaadi="AD",
+        course_code="AD 585",
+        section="01",
+        title="LEGACY STALE ROW",
+        ects=7.0,
+    )
+    session.add(c)
+    session.flush()
+    session.add_all([
+        CourseSlot(course_id=c.id, day_code="", slot_hour=None),
+        CourseSlot(course_id=c.id, day_code="S", slot_hour=None),
+    ])
+    session.commit()
+
+    clean_payload = [
+        {
+            "term": "2025/2026-2",
+            "department": "AD",
+            "course_code": "AD 585",
+            "section": "01",
+            "course_name": "CORPORATE FINANCE",
+            "instructor": "STAFF",
+            "credits": 3,
+            "ects": 7.5,
+            "slots": [{"day": "M", "hour": 2, "room": "IB 101"}],
+        }
+    ]
+    client = MagicMock(spec=ScraperClient)
+    client.get.side_effect = lambda path, params=None: (
+        ["2025/2026-2"] if path == "terms" else
+        [{"term": "2025/2026-2", "status": "completed", "total_courses": 1, "started_at": run_ts}]
+        if path == "feeds/runs" else clean_payload
+    )
+
+    synced_first = sync_terms_and_new_offerings(session, client)
+    assert synced_first == 1
+    healed = session.query(Course).filter(Course.course_code == "AD 585").first()
+    assert healed.ects == 7.5
+    assert [(s.day_code, s.slot_hour) for s in healed.slots] == [("M", 2)]
+
+    # Second run sees clean slots + matching count -> does not loop
+    synced_second = sync_terms_and_new_offerings(session, client)
+    assert synced_second == 0
+
+
+def test_sync_scraper_departments_resolves_raw_codes_from_csv_and_upstream():
+    """_sync_scraper_departments resolves code-only names like AE/CMPE via upstream bolum or departments.csv."""
+    from scripts.sync_from_scraper import _sync_scraper_departments
+
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)()
+
+    # Pre-existing raw code-only row should be upgraded in place
+    session.add(Department(kisaadi="CMPE", bolum="CMPE"))
+    session.commit()
+
+    client = MagicMock(spec=ScraperClient)
+    client.get.return_value = [
+        {"code": "CMPE", "name": "CMPE"},
+        {"code": "AE", "name": ""},
+        {"code": "AD", "bolum": "MANAGEMENT"},
+        {"code": "NEWD", "name": "NEWD", "bolum": "NEW DEPARTMENT"},
+    ]
+
+    _sync_scraper_departments(session, client, dry_run=False)
+    by_code = {d.kisaadi: d.bolum for d in session.query(Department).all()}
+    assert by_code["CMPE"] == "COMPUTER ENGINEERING"
+    assert by_code["AE"] != "AE"
+    assert by_code["AE"] == "SCHOOL OF FOREIGN LANGUAGES"
+    assert by_code["AD"] == "MANAGEMENT"
+    assert by_code["NEWD"] == "NEW DEPARTMENT"

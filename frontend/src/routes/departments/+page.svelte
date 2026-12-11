@@ -427,7 +427,7 @@
     </aside>
 
     <!-- Main Content -->
-    <main class="lg:col-span-3 space-y-6">
+    <section aria-label="Department archive details" class="lg:col-span-3 space-y-6">
       <div class="sr-only" role="status" aria-live="polite">
         {#if !loading && selectedDept && !fetchError}
           {selectedDept}: showing {viewMode === 'courses' ? `${uniqueCourses.length} courses` : `${deptInstructors.length} instructors`}
@@ -541,7 +541,7 @@
           <p class="font-sans text-xs sm:text-sm text-[#525f7f] dark:text-slate-400 mt-2 max-w-sm">Choose an academic department from the list to view its complete historical curriculum and instructor index.</p>
         </div>
       {/if}
-    </main>
+    </section>
   </div>
 </div>
 

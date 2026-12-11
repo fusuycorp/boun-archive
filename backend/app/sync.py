@@ -330,15 +330,33 @@ def ensure_instructor(
     return inst.id
 
 
+_ROOM_PLACEHOLDER_VALUES = frozenset({"TBA", "N/A", "NONE", "NULL"})
+
+
+def normalize_room_name(room_name: str | None) -> str | None:
+    """Normalize classroom names, stripping trailing dots and rejecting punctuation-only placeholders."""
+    if not room_name:
+        return None
+    name = " ".join(str(room_name).split()).strip()
+    if not name or name.upper() in _ROOM_PLACEHOLDER_VALUES:
+        return None
+    name = name.rstrip(".").strip()
+    if not name or name.upper() in _ROOM_PLACEHOLDER_VALUES:
+        return None
+    if not any(ch.isalnum() for ch in name):
+        return None
+    return name
+
+
 def ensure_room(
     session: Session,
     room_name: str | None,
     room_cache: dict[str, int] | None = None
 ) -> int | None:
     """Ensure classroom exists and return room ID."""
-    if not room_name or not room_name.strip() or room_name.strip().upper() in ("TBA", "N/A", "NONE"):
+    name = normalize_room_name(room_name)
+    if not name:
         return None
-    name = room_name.strip()
     if room_cache is not None and name in room_cache:
         return room_cache[name]
 
@@ -387,8 +405,7 @@ def _parse_raw_slots(
         day_code = _normalize_day_code(day_raw) if day_raw else None
         if not day_code:
             continue
-        room_name = (s.get("room") or s.get("room_name") or "").strip()
-        clean_room = room_name if room_name and room_name.upper() not in ("N/A", "TBA", "NONE") else None
+        clean_room = normalize_room_name(s.get("room") or s.get("room_name"))
         raw_order = clean_int(s.get("slot_order"))
         slot_order = raw_order if raw_order is not None and raw_order >= 0 else len(parsed_slots)
         slot_title = s.get("slot_title")
@@ -590,6 +607,16 @@ def ensure_schema_columns(engine: Any) -> None:
                 conn.execute(text(f"ALTER TABLE course_slots ADD COLUMN {col} {ddl}"))
 
 
+_SECT_PARAM_CORRUPTION_RE = re.compile(r"(?:\u00a7|%C2%A7|%A7)ion=", re.IGNORECASE)
+
+
+def repair_desc_url_query(val: str | None) -> str | None:
+    """Repair HTML-entity `&section=` -> `§ion=` / `%C2%A7ion=` query corruption in place."""
+    if not val or not isinstance(val, str):
+        return val
+    return _SECT_PARAM_CORRUPTION_RE.sub("&section=", val)
+
+
 def _sanitize_http_url(val: Any) -> str | None:
     """Accept only http(s) URLs with a valid host, no whitespace/CRLF, up to 2048 characters."""
     if not val:
@@ -601,6 +628,17 @@ def _sanitize_http_url(val: Any) -> str | None:
     if parsed.scheme in ("http", "https") and parsed.netloc:
         return clean
     return None
+
+
+def normalize_desc_url(val: Any) -> str | None:
+    """Sanitize an HTTP(S) description URL and repair `§ion=` / `%C2%A7ion=` corruption."""
+    sanitized = _sanitize_http_url(val)
+    return repair_desc_url_query(sanitized) if sanitized is not None else None
+
+
+def _is_course_specific_desc_url(url: str | None) -> bool:
+    """Return True when url points to a course-specific registration description page."""
+    return bool(url and "coursedescription.asp" in url.lower())
 
 
 def upsert_course_catalog(
@@ -684,12 +722,28 @@ def _extract_desc_url_update(val_payload: dict[str, Any]) -> tuple[str | None, b
     has_primary = isinstance(raw_primary, str) and bool(raw_primary.strip())
     has_fallback = isinstance(raw_fallback, str) and bool(raw_fallback.strip())
     if has_primary:
-        return _sanitize_http_url(raw_primary), False
+        return normalize_desc_url(raw_primary), False
     if has_fallback:
-        return _sanitize_http_url(raw_fallback), False
+        return normalize_desc_url(raw_fallback), False
     chosen = raw_primary if raw_primary is not None else raw_fallback
     should_clear = raw_primary == "" or raw_fallback == ""
-    return _sanitize_http_url(chosen), should_clear
+    return normalize_desc_url(chosen), should_clear
+
+
+def _resolve_desc_url_field(
+    val_payload: dict[str, Any],
+    existing_course: models.Course | None,
+) -> tuple[str | None, bool]:
+    desc_val, should_clear = _extract_desc_url_update(val_payload)
+    existing_desc = normalize_desc_url(getattr(existing_course, "desc_url", None))
+    if (
+        existing_desc
+        and _is_course_specific_desc_url(existing_desc)
+        and not should_clear
+        and not _is_course_specific_desc_url(desc_val)
+    ):
+        return existing_desc, False
+    return desc_val, should_clear
 
 
 def _extract_enrichment_fields(
@@ -702,7 +756,7 @@ def _extract_enrichment_fields(
     clear_fields: set[str] = set()
 
     if "desc_url" in val_payload or "description_link_url" in val_payload:
-        desc_val, should_clear = _extract_desc_url_update(val_payload)
+        desc_val, should_clear = _resolve_desc_url_field(val_payload, existing_course)
         fields["desc_url"] = desc_val
         if should_clear:
             clear_fields.add("desc_url")
@@ -935,6 +989,27 @@ _FLAT_COURSE_KEYS = (
 )
 
 
+def _canonicalize_utc_timestamp(ts: str | datetime | None) -> str:
+    """Canonicalize ISO-8601 timestamps to UTC `Z` form for deterministic deduplication."""
+    if ts is None:
+        dt = datetime.now(UTC)
+        return dt.isoformat().replace("+00:00", "Z")
+    if isinstance(ts, datetime):
+        dt = ts if ts.tzinfo is not None else ts.replace(tzinfo=UTC)
+        return dt.astimezone(UTC).isoformat().replace("+00:00", "Z")
+    raw = str(ts).strip()
+    if not raw:
+        return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    iso_candidate = f"{raw[:-1]}+00:00" if raw.endswith(("Z", "z")) else raw
+    try:
+        dt = datetime.fromisoformat(iso_candidate)
+    except ValueError:
+        return raw[:50]
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
 def _record_course_change(
     session: Session,
     item: dict[str, Any],
@@ -946,6 +1021,10 @@ def _record_course_change(
 ) -> None:
     """Persist a CourseChange audit record for a delta event (idempotent on retry)."""
     raw_type = str(item.get("change_type") or "")[:32]
+    canonical_ts = _canonicalize_utc_timestamp(timestamp)
+    ts_variants = {canonical_ts}
+    if canonical_ts.endswith("Z"):
+        ts_variants.add(f"{canonical_ts[:-1]}+00:00")
     existing = (
         session.query(models.CourseChange.id)
         .filter(
@@ -954,7 +1033,7 @@ def _record_course_change(
             models.CourseChange.dept_kisaadi == dept_kisaadi,
             models.CourseChange.course_code == course_code,
             models.CourseChange.section == section,
-            models.CourseChange.timestamp == timestamp,
+            models.CourseChange.timestamp.in_(ts_variants),
         )
         .first()
     )
@@ -968,7 +1047,7 @@ def _record_course_change(
             dept_kisaadi=dept_kisaadi,
             course_code=course_code,
             section=section,
-            timestamp=timestamp,
+            timestamp=canonical_ts,
             old_value=json.dumps(item.get("old_value")) if item.get("old_value") else None,
             new_value=json.dumps(item.get("new_value")) if item.get("new_value") else None,
             details=str(details)[:4000] if details is not None else None,
@@ -1033,12 +1112,36 @@ def _apply_room_only_delta(
             )
             return None
         for slot, raw_room in zip(ordered_slots, rooms_list):
-            r_name = str(raw_room or "").strip()
-            slot.room_id = ensure_room(session, r_name, room_cache) if r_name and r_name.upper() not in ("N/A", "TBA", "NONE") else None
+            slot.room_id = ensure_room(session, str(raw_room) if raw_room is not None else None, room_cache)
         session.flush()
     if touched_course_ids is not None:
         touched_course_ids.add(course.id)
     return course.id
+
+
+def _update_course_desc_urls(
+    courses: list[models.Course],
+    section: str | None,
+    val_payload: dict[str, Any],
+) -> None:
+    if "description_link_url" not in val_payload and "desc_url" not in val_payload:
+        return
+    incoming_desc = normalize_desc_url(val_payload.get("desc_url"))
+    incoming_link = normalize_desc_url(val_payload.get("description_link_url"))
+    candidate_url = incoming_desc or incoming_link
+    for c in courses:
+        if section is not None and c.section != section:
+            continue
+        existing_url = normalize_desc_url(c.desc_url)
+        if existing_url != c.desc_url:
+            c.desc_url = existing_url
+        if candidate_url is None:
+            continue
+        if _is_course_specific_desc_url(existing_url) and not _is_course_specific_desc_url(candidate_url):
+            continue
+        if existing_url and incoming_desc is None and incoming_link is not None:
+            continue
+        c.desc_url = candidate_url
 
 
 def _apply_description_delta(
@@ -1057,11 +1160,7 @@ def _apply_description_delta(
         models.Course.course_code == course_code,
     ).all()
     if not dry_run:
-        desc_url = _sanitize_http_url(val_payload.get("description_link_url") or val_payload.get("desc_url"))
-        if "description_link_url" in val_payload or "desc_url" in val_payload:
-            for c in courses:
-                if section is None or c.section == section:
-                    c.desc_url = desc_url
+        _update_course_desc_urls(courses, section, val_payload)
         has_inline_cat = any(
             val_payload.get(k) for k in ("en_text", "tr_text", "canonical_text", "catalog_text", "catalog_en_text", "catalog_tr_text")
         )

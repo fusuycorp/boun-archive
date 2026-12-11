@@ -339,23 +339,105 @@ def _resolve_semester_bounds(term_id: str | None) -> tuple[tuple[int, int, int],
         return ((start_d.year, start_d.month, start_d.day), f"{end_d:%Y%m%d}T235959Z")
     return OFFICIAL_TERM_BOUNDS["2026-2027-1"]
 
+def _canonical_term_key(term_id: str | None) -> str:
+    return term_id.strip().replace("/", "-") if term_id else ""
+
+
+def _term_sort_key(term_id: str) -> tuple[date, str]:
+    bounds = resolve_term_date_range(term_id)
+    return (bounds[0] if bounds is not None else date.min, _canonical_term_key(term_id))
+
+
+def _has_valid_ical_slot(item: dict[str, Any]) -> bool:
+    for s in item.get("slots") or []:
+        day_code = s.get("day") or s.get("day_code")
+        slot_hour = s.get("hour") if s.get("hour") is not None else s.get("slot_hour")
+        if not day_code or slot_hour is None or day_code not in DAY_ICAL_MAP:
+            continue
+        try:
+            hr = int(slot_hour)
+        except (TypeError, ValueError):
+            continue
+        if 1 <= hr <= 14:
+            return True
+    return False
+
+
+def _pick_slotted_ics_term(
+    slotted_terms: list[tuple[str, str | None, list[dict[str, Any]]]],
+    effective_current: str | None,
+    current_canon: str,
+) -> tuple[str | None, list[dict[str, Any]]]:
+    for canon, raw_tid, items in slotted_terms:
+        if current_canon and canon == current_canon:
+            return raw_tid, items
+    if effective_current:
+        cur_key = _term_sort_key(effective_current)
+        at_or_before = [e for e in slotted_terms if e[1] and _term_sort_key(e[1]) <= cur_key]
+        if at_or_before:
+            _, raw_tid, items = max(at_or_before, key=lambda e: _term_sort_key(e[1]))
+            return raw_tid, items
+    _, raw_tid, items = max(
+        slotted_terms,
+        key=lambda e: _term_sort_key(e[1]) if e[1] else (date.min, ""),
+    )
+    return raw_tid, items
+
+
+def _select_ics_term(
+    history_or_course: list[dict[str, Any]],
+    target_term: str | None = None,
+    current_term_id: str | None = None,
+) -> tuple[str | None, list[dict[str, Any]]]:
+    """Select the best term and matching entries for iCalendar export without emitting empty calendars when slots exist."""
+    if not history_or_course:
+        return None, []
+
+    by_canon: dict[str, tuple[str | None, list[dict[str, Any]]]] = {}
+    for item in history_or_course:
+        raw_tid = item.get("term_id") or item.get("term")
+        canon = _canonical_term_key(raw_tid)
+        by_canon.setdefault(canon, (raw_tid, []))[1].append(item)
+
+    if target_term:
+        return by_canon.get(_canonical_term_key(target_term), (target_term, []))
+
+    distinct_terms = [raw_tid for raw_tid, _ in by_canon.values() if raw_tid]
+    effective_current = current_term_id or resolve_current_term_id(distinct_terms)
+    current_canon = _canonical_term_key(effective_current)
+
+    slotted_terms = [
+        (canon, raw_tid, items)
+        for canon, (raw_tid, items) in by_canon.items()
+        if any(_has_valid_ical_slot(it) for it in items)
+    ]
+    if slotted_terms:
+        return _pick_slotted_ics_term(slotted_terms, effective_current, current_canon)
+
+    if current_canon and current_canon in by_canon:
+        return by_canon[current_canon]
+    first_tid = history_or_course[0].get("term_id") or history_or_course[0].get("term")
+    first_canon = _canonical_term_key(first_tid)
+    return by_canon.get(first_canon, (first_tid, history_or_course))
+
+
 def generate_course_schedule_ics(
     course_code: str,
     history_or_course: list[dict[str, Any]],
-    calendar_title: str | None = None
+    calendar_title: str | None = None,
+    target_term: str | None = None,
+    current_term_id: str | None = None,
 ) -> str:
     from datetime import date, timedelta
     cal_title = _escape_ical_text(calendar_title or f"BOUN {course_code} Schedule")
     now_str = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
 
     events = []
-    # Filter to most recent term if history list provided
-    latest_term = None
-    if history_or_course:
-        latest_term = history_or_course[0].get("term_id") or history_or_course[0].get("term")
-        target_items = [h for h in history_or_course if (h.get("term_id") or h.get("term")) == latest_term] or history_or_course
-    else:
-        target_items = []
+    latest_term, target_items = _select_ics_term(
+        history_or_course,
+        target_term=target_term,
+        current_term_id=current_term_id,
+    )
 
     (start_yr, start_mo, start_day), until_utc = _resolve_semester_bounds(latest_term)
     sem_start_date = date(start_yr, start_mo, start_day)

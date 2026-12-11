@@ -1,4 +1,5 @@
 import argparse
+import csv
 import json
 import logging
 import os
@@ -11,12 +12,12 @@ from datetime import UTC, datetime
 from typing import Any
 
 from dotenv import load_dotenv
-from sqlalchemy import create_engine, func, text
+from sqlalchemy import create_engine, func, or_, text
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.orm import joinedload, selectinload, sessionmaker
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _pathutil import add_import_paths
+from _pathutil import ROOT_DIR, add_import_paths
 
 add_import_paths()
 
@@ -42,6 +43,8 @@ from app.sync import (
     ensure_term,
     normalize_code,
     normalize_code_compact,
+    normalize_desc_url,
+    normalize_room_name,
     normalize_section,
     normalize_session_type,
     sync_meili_documents,
@@ -62,6 +65,8 @@ __all__ = [
     "clean_int",
     "normalize_code",
     "normalize_code_compact",
+    "normalize_desc_url",
+    "normalize_room_name",
     "normalize_section",
     "normalize_session_type",
     "ensure_term",
@@ -644,6 +649,43 @@ def _fetch_term_courses(client: ScraperClient, term_id: str) -> list[dict[str, A
     return courses
 
 
+def _corrupted_slot_filter():
+    return or_(
+        CourseSlot.day_code.is_(None),
+        func.trim(CourseSlot.day_code) == "",
+        CourseSlot.slot_hour.is_(None),
+        CourseSlot.day_code.notin_(VALID_DAYS),
+    )
+
+
+def _term_has_corrupted_slots(session, term_id: str) -> bool:
+    """Return True if a term contains legacy empty or invalid placeholder CourseSlot rows."""
+    row = (
+        session.query(CourseSlot.id)
+        .join(Course, Course.id == CourseSlot.course_id)
+        .filter(Course.term_id == term_id, _corrupted_slot_filter())
+        .first()
+    )
+    return row is not None
+
+
+def _prune_corrupted_term_slots(session, term_id: str) -> set[int]:
+    """Delete legacy empty or invalid placeholder CourseSlot rows for a term."""
+    corrupted_rows = (
+        session.query(CourseSlot.id, CourseSlot.course_id)
+        .join(Course, Course.id == CourseSlot.course_id)
+        .filter(Course.term_id == term_id, _corrupted_slot_filter())
+        .all()
+    )
+    if not corrupted_rows:
+        return set()
+    slot_ids = [sid for sid, _ in corrupted_rows]
+    affected_course_ids = {cid for _, cid in corrupted_rows if cid is not None}
+    session.query(CourseSlot).filter(CourseSlot.id.in_(slot_ids)).delete(synchronize_session=False)
+    logger.info("Pruned %d legacy/corrupted placeholder slot(s) from term %s.", len(slot_ids), term_id)
+    return affected_course_ids
+
+
 def _prune_missing_term_courses(
     session,
     term_id: str,
@@ -665,6 +707,50 @@ def _prune_missing_term_courses(
     return pruned_ids
 
 
+def _upsert_backfill_course_item(
+    session,
+    term_id: str,
+    item: dict[str, Any],
+    caches: dict[str, dict[str, Any]],
+    catalog_seen: set[str],
+    dry_run: bool,
+) -> tuple[tuple[str | None, str, str | None] | None, Course | None]:
+    snaps = {k: dict(v) for k, v in caches.items()}
+    snap_catalog = set(catalog_seen)
+    try:
+        with session.begin_nested():
+            dept_kisaadi = item.get("department")
+            course_code = normalize_code(item.get("course_code"))
+            section = normalize_section(item.get("section"))
+            if not course_code:
+                return None, None
+            norm_dept = _normalize_course_department(session, dept_kisaadi, caches["dept"])
+            course = _upsert_course(
+                session=session,
+                term_id=term_id,
+                dept_kisaadi=dept_kisaadi,
+                course_code=course_code,
+                section=section,
+                val_payload=item,
+                inst_cache=caches["inst"],
+                room_cache=caches["room"],
+                dept_cache=caches["dept"],
+                term_cache=caches["term"],
+                dry_run=dry_run,
+                catalog_seen=catalog_seen,
+                allow_null_dept_fallback=not (dept_kisaadi and str(dept_kisaadi).strip()),
+            )
+            return (norm_dept, course_code, section), course
+    except Exception as e:
+        for k, snap in snaps.items():
+            caches[k].clear()
+            caches[k].update(snap)
+        catalog_seen.clear()
+        catalog_seen.update(snap_catalog)
+        logger.warning("Skipping anomalous course %s in term %s: %s", item.get("course_code"), term_id, e)
+        return None, None
+
+
 def _backfill_term_impl(
     session,
     client: ScraperClient,
@@ -679,6 +765,11 @@ def _backfill_term_impl(
 
     courses_raw, is_complete = _fetch_term_courses_with_status(client, term_id)
     if not courses_raw:
+        if is_complete and not dry_run:
+            cleaned_slot_course_ids = _prune_corrupted_term_slots(session, term_id)
+            if cleaned_slot_course_ids:
+                session.commit()
+                _sync_or_queue_meili(session, meili_index, cleaned_slot_course_ids, set(), dry_run=False)
         logger.warning("No courses retrieved for term: %s (is_complete=%s)", term_id, is_complete)
         return 0, is_complete
 
@@ -695,49 +786,18 @@ def _backfill_term_impl(
     incoming_keys: set[tuple[str | None, str, str | None]] = set()
 
     for item in courses_raw:
-        snaps = {k: dict(v) for k, v in caches.items()}
-        snap_catalog = set(catalog_seen)
-        try:
-            with session.begin_nested():
-                dept_kisaadi = item.get("department")
-                course_code = normalize_code(item.get("course_code"))
-                section = normalize_section(item.get("section"))
-                if not course_code:
-                    continue
-                norm_dept = _normalize_course_department(session, dept_kisaadi, caches["dept"])
-                incoming_keys.add((norm_dept, course_code, section))
-                course = _upsert_course(
-                    session=session,
-                    term_id=term_id,
-                    dept_kisaadi=dept_kisaadi,
-                    course_code=course_code,
-                    section=section,
-                    val_payload=item,
-                    inst_cache=caches["inst"],
-                    room_cache=caches["room"],
-                    dept_cache=caches["dept"],
-                    term_cache=caches["term"],
-                    dry_run=dry_run,
-                    catalog_seen=catalog_seen,
-                    allow_null_dept_fallback=not (dept_kisaadi and str(dept_kisaadi).strip()),
-                )
-                if course:
-                    touched_courses.append(course)
-        except Exception as e:
-            for k, snap in snaps.items():
-                caches[k].clear()
-                caches[k].update(snap)
-            catalog_seen.clear()
-            catalog_seen.update(snap_catalog)
-            logger.warning("Skipping anomalous course %s in term %s: %s", item.get("course_code"), term_id, e)
+        key, course = _upsert_backfill_course_item(session, term_id, item, caches, catalog_seen, dry_run)
+        if key is not None:
+            incoming_keys.add(key)
+        if course is not None:
+            touched_courses.append(course)
 
-    pruned_ids: set[int] = set()
-    if prune_missing and is_complete and courses_raw and not dry_run:
-        pruned_ids = _prune_missing_term_courses(session, term_id, incoming_keys)
+    pruned_ids = _prune_missing_term_courses(session, term_id, incoming_keys) if (prune_missing and is_complete and not dry_run) else set()
+    cleaned_slot_course_ids = _prune_corrupted_term_slots(session, term_id) if (is_complete and not dry_run) else set()
 
     if not dry_run:
         session.commit()
-        touched_id_set = {c.id for c in touched_courses if c.id is not None} - pruned_ids
+        touched_id_set = ({c.id for c in touched_courses if c.id is not None} | cleaned_slot_course_ids) - pruned_ids
         _sync_or_queue_meili(session, meili_index, touched_id_set, pruned_ids, dry_run=False)
 
     logger.info("Backfill completed for term %s (%d courses upserted).", term_id, len(touched_courses))
@@ -826,30 +886,52 @@ def _reconcile_term_offerings(
     upstream_run: dict[str, Any] | None,
     dry_run: bool,
 ) -> int:
-    """Reconcile a single term against upstream snapshot counts or new 0-course state."""
+    """Reconcile a single term against upstream count drift, corrupted slots, or new 0-course state."""
     course_count = session.query(Course.id).filter(Course.term_id == term_id).count()
-    if upstream_run is not None and course_count < upstream_run["total"]:
-        if _last_reconciled_run(session, term_id) == upstream_run["started_at"]:
+    has_corrupted_slots = _term_has_corrupted_slots(session, term_id)
+    count_mismatch = upstream_run is not None and course_count != upstream_run["total"]
+
+    if has_corrupted_slots or count_mismatch:
+        if (
+            not has_corrupted_slots
+            and upstream_run is not None
+            and _last_reconciled_run(session, term_id) == upstream_run["started_at"]
+        ):
             logger.info(
-                "Term '%s' trails upstream (%d/%d courses) but was already reconciled against run %s; skipping.",
+                "Term '%s' differs from upstream (%d/%d courses) but was already reconciled against run %s; skipping.",
                 term_id, course_count, upstream_run["total"], upstream_run["started_at"],
             )
             return 0
+        reason = (
+            "corrupted/empty placeholder slots"
+            if has_corrupted_slots and not count_mismatch
+            else f"count mismatch ({course_count}/{upstream_run['total']} courses)"
+        )
         logger.info(
-            "Term '%s' incomplete locally (%d/%d courses). Starting reconciliation backfill...",
-            term_id, course_count, upstream_run["total"],
+            "Term '%s' needs reconciliation (%s). Starting backfill with prune_missing=True...",
+            term_id, reason,
         )
         synced, is_complete = _backfill_term_impl(
-            session, client, meili_index=meili_index, term_id=term_id, dry_run=dry_run
+            session,
+            client,
+            meili_index=meili_index,
+            term_id=term_id,
+            dry_run=dry_run,
+            prune_missing=True,
         )
-        if not dry_run and is_complete and (synced > 0 or upstream_run["total"] == 0):
+        if not dry_run and is_complete and upstream_run is not None and (synced > 0 or upstream_run["total"] == 0):
             _mark_term_reconciled(session, term_id, upstream_run["started_at"])
         return synced
 
     if course_count == 0 and _last_reconciled_run(session, term_id) is None:
         logger.info("Found new upstream term '%s' with 0 local courses. Starting automatic backfill...", term_id)
         synced, is_complete = _backfill_term_impl(
-            session, client, meili_index=meili_index, term_id=term_id, dry_run=dry_run
+            session,
+            client,
+            meili_index=meili_index,
+            term_id=term_id,
+            dry_run=dry_run,
+            prune_missing=True,
         )
         if not dry_run and is_complete and upstream_run is not None:
             marker = "zero_upstream_offerings" if upstream_run["total"] == 0 else (
@@ -1014,22 +1096,100 @@ def _apply_db_hygiene(session, dry_run: bool) -> None:
         session.rollback()
 
 
-def _sync_scraper_departments(session, client: ScraperClient, dry_run: bool) -> None:
+def _load_department_csv_names(csv_path: str | None = None) -> dict[str, str]:
+    """Load canonical `kisaadi -> bolum` display names from departments.csv when available."""
+    candidates = (
+        [csv_path]
+        if csv_path
+        else [
+            os.path.join(ROOT_DIR, "departments.csv"),
+            os.path.join(os.getcwd(), "departments.csv"),
+            os.path.join(ROOT_DIR, "backend", "departments.csv"),
+        ]
+    )
+    mapping: dict[str, str] = {}
+    for path in candidates:
+        if not path or not os.path.isfile(path):
+            continue
+        try:
+            with open(path, encoding="utf-8", newline="") as f:
+                for row in csv.DictReader(f):
+                    kisaadi = (row.get("kisaadi") or "").strip().upper()
+                    bolum = (row.get("bolum") or row.get("name") or "").strip()
+                    if kisaadi and bolum and kisaadi not in mapping:
+                        mapping[kisaadi] = bolum
+            if mapping:
+                return mapping
+        except OSError as e:
+            logger.warning("Could not read departments.csv at %s: %s", path, e)
+    return mapping
+
+
+def _resolve_department_display_name(
+    code: str,
+    d_item: dict[str, Any] | None,
+    csv_names: dict[str, str],
+) -> str:
+    """Resolve a human-readable department display name from upstream payload or departments.csv."""
+    if isinstance(d_item, dict):
+        for key in ("bolum", "name", "url_bolum"):
+            raw = (d_item.get(key) or "").strip()
+            if raw and raw.upper() != code:
+                return raw
+    if code in csv_names and csv_names[code].upper() != code:
+        return csv_names[code]
+    mapped_dept = SUBJECT_PREFIX_TO_DEPT.get(code)
+    if mapped_dept and mapped_dept in csv_names and csv_names[mapped_dept].upper() != code:
+        return csv_names[mapped_dept]
+    if isinstance(d_item, dict):
+        for key in ("bolum", "name"):
+            raw = (d_item.get(key) or "").strip()
+            if raw:
+                return raw
+    return code
+
+
+def _upsert_department_entry(
+    session,
+    dept_cache: dict[str, Department],
+    d_item: Any,
+    csv_names: dict[str, str],
+    dry_run: bool,
+) -> None:
+    if not isinstance(d_item, dict):
+        return
+    code = (d_item.get("code") or d_item.get("kisaadi") or "").strip().upper()
+    if not code or any(ch.isdigit() for ch in code):
+        return
+    display_name = _resolve_department_display_name(code, d_item, csv_names)
+    if code not in dept_cache:
+        dept = Department(kisaadi=code, bolum=display_name)
+        if not dry_run:
+            session.add(dept)
+        dept_cache[code] = dept
+    elif (dept_cache[code].bolum or "").strip().upper() == code and display_name.upper() != code and not dry_run:
+        dept_cache[code].bolum = display_name
+
+
+def _sync_scraper_departments(
+    session,
+    client: ScraperClient,
+    dry_run: bool,
+    csv_path: str | None = None,
+) -> None:
     logger.info("Fetching and syncing academic departments from scraper...")
     scraper_depts = client.get("departments")
     if not scraper_depts or not isinstance(scraper_depts, list):
         return
+    csv_names = _load_department_csv_names(csv_path=csv_path)
     dept_cache: dict[str, Department] = {d.kisaadi: d for d in session.query(Department).all()}
     for d_item in scraper_depts:
-        if not isinstance(d_item, dict):
-            continue
-        code = (d_item.get("code") or d_item.get("kisaadi") or "").strip().upper()
-        name = (d_item.get("name") or d_item.get("bolum") or "").strip()
-        if code and not any(ch.isdigit() for ch in code) and code not in dept_cache:
-            dept = Department(kisaadi=code, bolum=name or code)
-            if not dry_run:
-                session.add(dept)
-            dept_cache[code] = dept
+        _upsert_department_entry(session, dept_cache, d_item, csv_names, dry_run)
+    for code, dept in dept_cache.items():
+        if (dept.bolum or "").strip().upper() == code:
+            upgraded = _resolve_department_display_name(code, None, csv_names)
+            if upgraded.upper() != code and not dry_run:
+                dept.bolum = upgraded
     if not dry_run:
         session.commit()
         logger.info("Departments synchronized (%d total).", len(dept_cache))

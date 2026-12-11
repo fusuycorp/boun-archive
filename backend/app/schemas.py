@@ -1,6 +1,8 @@
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from .sync import repair_desc_url_query
 
 SessionType = Literal["class", "ps", "lab"]
 
@@ -14,6 +16,8 @@ class Term(TermBase):
     start_date: str | None = None
     end_date: str | None = None
     is_current: bool = False
+    has_schedule_slots: bool = False
+    has_assigned_rooms: bool = False
     model_config = ConfigDict(from_attributes=True)
 
 class DepartmentBase(BaseModel):
@@ -74,6 +78,11 @@ class CourseBase(BaseModel):
     desc_url: str | None = None
     syllabus_url: str | None = None
     has_syllabus: bool = False
+
+    @field_validator("desc_url", mode="before")
+    @classmethod
+    def sanitize_desc_url(cls, v: Any) -> Any:
+        return repair_desc_url_query(v) if isinstance(v, str) else v
 
 class Course(CourseBase):
     id: int
@@ -217,4 +226,9 @@ class CourseSyllabusResponse(BaseModel):
     syllabus_url: str | None = None
     desc_url: str | None = None
     syllabus_text: str = ""
+
+    @field_validator("desc_url", mode="before")
+    @classmethod
+    def sanitize_desc_url(cls, v: Any) -> Any:
+        return repair_desc_url_query(v) if isinstance(v, str) else v
 

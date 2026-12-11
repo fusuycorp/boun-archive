@@ -8,6 +8,8 @@ export interface Term {
   start_date?: string | null;
   end_date?: string | null;
   is_current?: boolean;
+  has_schedule_slots?: boolean;
+  has_assigned_rooms?: boolean;
 }
 
 export interface Department {

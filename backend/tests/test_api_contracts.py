@@ -19,7 +19,11 @@ def test_terms_contract(client: TestClient):
     assert "id" in term
     assert "academic_year" in term
     assert "semester_num" in term
+    assert "has_schedule_slots" in term
+    assert "has_assigned_rooms" in term
     assert term["id"] == "2024-2025-1"
+    assert term["has_schedule_slots"] is True
+    assert term["has_assigned_rooms"] is True
 
 
 def test_departments_contract(client: TestClient):
@@ -319,3 +323,110 @@ def test_meili_boot_lock_skips_when_held_and_handles_outage(monkeypatch):
     meili_spy.index.side_effect = RuntimeError("Meili offline")
     main_module._init_meilisearch_on_boot()
     assert released == [fake_conn]
+
+
+def test_terms_slot_and_room_availability_flags(client: TestClient, db_session):
+    """GET /v1/terms exposes accurate has_schedule_slots and has_assigned_rooms flags."""
+    from app import models
+
+    extra_terms = [
+        models.Term(id="2026/2027-3", academic_year="2026/2027", semester_num=3),
+        models.Term(id="2026/2027-2", academic_year="2026/2027", semester_num=2),
+        models.Term(id="2026/2027-1", academic_year="2026/2027", semester_num=1),
+    ]
+    c_unassigned = models.Course(
+        term_id="2026/2027-3",
+        dept_kisaadi="CMPE",
+        course_code="FLAG 301",
+        section="01",
+        title="No Room Slot",
+    )
+    c_placeholder = models.Course(
+        term_id="2026/2027-2",
+        dept_kisaadi="CMPE",
+        course_code="FLAG 201",
+        section="01",
+        title="Empty Placeholder Slot",
+    )
+    c_assigned = models.Course(
+        term_id="2026/2027-1",
+        dept_kisaadi="CMPE",
+        course_code="FLAG 101",
+        section="01",
+        title="Assigned Room Slot",
+    )
+    db_session.add_all(extra_terms + [c_unassigned, c_placeholder, c_assigned])
+    db_session.flush()
+    db_session.add_all([
+        models.CourseSlot(course_id=c_unassigned.id, day_code="M", slot_hour=2, room_id=None),
+        models.CourseSlot(course_id=c_placeholder.id, day_code="", slot_hour=None, room_id=1),
+        models.CourseSlot(course_id=c_assigned.id, day_code="T", slot_hour=3, room_id=1),
+    ])
+    db_session.commit()
+
+    try:
+        res = client.get("/v1/terms")
+        assert res.status_code == 200
+        by_id = {t["id"]: t for t in res.json()}
+        assert by_id["2026/2027-3"]["has_schedule_slots"] is True
+        assert by_id["2026/2027-3"]["has_assigned_rooms"] is False
+        assert by_id["2026/2027-2"]["has_schedule_slots"] is False
+        assert by_id["2026/2027-2"]["has_assigned_rooms"] is False
+        assert by_id["2026/2027-1"]["has_schedule_slots"] is True
+        assert by_id["2026/2027-1"]["has_assigned_rooms"] is True
+    finally:
+        for cid in (c_unassigned.id, c_placeholder.id, c_assigned.id):
+            db_session.query(models.CourseSlot).filter(models.CourseSlot.course_id == cid).delete()
+            db_session.query(models.Course).filter(models.Course.id == cid).delete()
+        db_session.query(models.Term).filter(
+            models.Term.id.in_(["2026/2027-3", "2026/2027-2", "2026/2027-1"])
+        ).delete(synchronize_session=False)
+        db_session.commit()
+
+
+def test_desc_url_section_corruption_repaired_in_api(client: TestClient, db_session):
+    """Corrupted §ion= / %C2%A7ion= desc_urls are defensively repaired to &section= on API read."""
+    from app import models
+
+    c1 = models.Course(
+        term_id="2024-2025-1",
+        dept_kisaadi="CMPE",
+        course_code="DESC 101",
+        section="01",
+        title="Corrupted Desc Section",
+        desc_url="https://registration.bogazici.edu.tr/scripts/coursedescription.asp?course=DESC101\u00a7ion=01&term=2024/2025-1",
+    )
+    c2 = models.Course(
+        term_id="2024-2025-1",
+        dept_kisaadi="CMPE",
+        course_code="DESC 101",
+        section="02",
+        title="Percent Corrupted Desc Section",
+        desc_url="https://registration.bogazici.edu.tr/scripts/coursedescription.asp?course=DESC101%C2%A7ion=02&term=2024/2025-1",
+    )
+    db_session.add_all([c1, c2])
+    db_session.commit()
+
+    try:
+        detail = client.get(f"/v1/courses/{c1.id}")
+        assert detail.status_code == 200
+        assert detail.json()["desc_url"] == (
+            "https://registration.bogazici.edu.tr/scripts/coursedescription.asp?course=DESC101&section=01&term=2024/2025-1"
+        )
+
+        syl = client.get(f"/v1/courses/{c2.id}/syllabus-text")
+        assert syl.status_code == 200
+        assert syl.json()["desc_url"] == (
+            "https://registration.bogazici.edu.tr/scripts/coursedescription.asp?course=DESC101&section=02&term=2024/2025-1"
+        )
+
+        hist = client.get("/v1/courses/history/DESC%20101")
+        assert hist.status_code == 200
+        urls = {row["section"]: row["desc_url"] for row in hist.json()}
+        assert urls["01"].endswith("course=DESC101&section=01&term=2024/2025-1")
+        assert urls["02"].endswith("course=DESC101&section=02&term=2024/2025-1")
+    finally:
+        db_session.query(models.Course).filter(models.Course.id.in_([c1.id, c2.id])).delete(
+            synchronize_session=False
+        )
+        db_session.commit()
