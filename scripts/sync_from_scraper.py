@@ -714,7 +714,7 @@ def _upsert_backfill_course_item(
     caches: dict[str, dict[str, Any]],
     catalog_seen: set[str],
     dry_run: bool,
-) -> tuple[tuple[str | None, str, str | None] | None, Course | None]:
+) -> tuple[tuple[str | None, str, str | None] | None, Course | None, bool]:
     snaps = {k: dict(v) for k, v in caches.items()}
     snap_catalog = set(catalog_seen)
     try:
@@ -723,7 +723,7 @@ def _upsert_backfill_course_item(
             course_code = normalize_code(item.get("course_code"))
             section = normalize_section(item.get("section"))
             if not course_code:
-                return None, None
+                return None, None, False
             norm_dept = _normalize_course_department(session, dept_kisaadi, caches["dept"])
             course = _upsert_course(
                 session=session,
@@ -740,7 +740,7 @@ def _upsert_backfill_course_item(
                 catalog_seen=catalog_seen,
                 allow_null_dept_fallback=not (dept_kisaadi and str(dept_kisaadi).strip()),
             )
-            return (norm_dept, course_code, section), course
+            return (norm_dept, course_code, section), course, False
     except Exception as e:
         for k, snap in snaps.items():
             caches[k].clear()
@@ -748,7 +748,31 @@ def _upsert_backfill_course_item(
         catalog_seen.clear()
         catalog_seen.update(snap_catalog)
         logger.warning("Skipping anomalous course %s in term %s: %s", item.get("course_code"), term_id, e)
-        return None, None
+        return None, None, True
+
+
+def _finalize_backfill_pruning(
+    session,
+    term_id: str,
+    incoming_keys: set[tuple[str | None, str, str | None]],
+    prune_missing: bool,
+    is_complete: bool,
+    failed_items: int,
+    dry_run: bool,
+) -> tuple[set[int], set[int]]:
+    if dry_run or not is_complete:
+        return set(), set()
+    pruned_ids: set[int] = set()
+    if prune_missing and failed_items > 0:
+        logger.warning(
+            "Skipping prune_missing for term %s because %d course item(s) failed to upsert.",
+            term_id,
+            failed_items,
+        )
+    elif prune_missing:
+        pruned_ids = _prune_missing_term_courses(session, term_id, incoming_keys)
+    cleaned_slot_course_ids = _prune_corrupted_term_slots(session, term_id)
+    return pruned_ids, cleaned_slot_course_ids
 
 
 def _backfill_term_impl(
@@ -784,16 +808,19 @@ def _backfill_term_impl(
     catalog_seen: set[str] = set()
     touched_courses: list[Course] = []
     incoming_keys: set[tuple[str | None, str, str | None]] = set()
+    failed_items = 0
 
     for item in courses_raw:
-        key, course = _upsert_backfill_course_item(session, term_id, item, caches, catalog_seen, dry_run)
+        key, course, failed = _upsert_backfill_course_item(session, term_id, item, caches, catalog_seen, dry_run)
+        failed_items += int(failed)
         if key is not None:
             incoming_keys.add(key)
         if course is not None:
             touched_courses.append(course)
 
-    pruned_ids = _prune_missing_term_courses(session, term_id, incoming_keys) if (prune_missing and is_complete and not dry_run) else set()
-    cleaned_slot_course_ids = _prune_corrupted_term_slots(session, term_id) if (is_complete and not dry_run) else set()
+    pruned_ids, cleaned_slot_course_ids = _finalize_backfill_pruning(
+        session, term_id, incoming_keys, prune_missing, is_complete, failed_items, dry_run
+    )
 
     if not dry_run:
         session.commit()

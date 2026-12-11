@@ -746,6 +746,16 @@ def _resolve_desc_url_field(
     return desc_val, should_clear
 
 
+def _sanitize_syllabus_text(raw_text: Any) -> str | None:
+    """Strip PostgreSQL-illegal NUL bytes and discard raw binary ZIP/PDF/OLE blobs."""
+    if not isinstance(raw_text, str):
+        return None
+    if raw_text.startswith(("PK\x03\x04", "%PDF-", "\xd0\xcf\x11\xe0")):
+        return None
+    cleaned = raw_text.replace("\x00", "").strip()
+    return cleaned or None
+
+
 def _extract_enrichment_fields(
     val_payload: dict[str, Any],
     is_new: bool,
@@ -774,9 +784,9 @@ def _extract_enrichment_fields(
             clear_fields.add("syllabus_hash")
 
     if "syllabus_text" in val_payload:
-        raw_text = (val_payload.get("syllabus_text") or "").strip()
-        fields["syllabus_text"] = raw_text or None
-        if raw_text == "":
+        raw_text = val_payload.get("syllabus_text")
+        fields["syllabus_text"] = _sanitize_syllabus_text(raw_text)
+        if isinstance(raw_text, str) and raw_text.strip() == "":
             clear_fields.add("syllabus_text")
 
     has_syl_signal = any(k in val_payload for k in ("has_syllabus", "syllabus_url", "syllabus_hash", "syllabus_text"))
