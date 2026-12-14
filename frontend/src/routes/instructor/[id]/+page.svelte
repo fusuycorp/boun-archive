@@ -1,7 +1,8 @@
 <script lang="ts">
+  import { goto } from "$app/navigation";
   import { page } from "$app/state";
-  import { User, History, BookOpen, Clock, Calendar, Download, Info, ArrowLeft, Search, ArrowRight, ExternalLink } from "lucide-svelte";
-  import { compileFoldedQuery, exportToCSV, formatSlotTime, matchesFoldedFields } from "$lib/utils";
+  import { User, History, BookOpen, Clock, Calendar, Download, Info, ArrowLeft, Search, ArrowRight, X } from "lucide-svelte";
+  import { compareTermIdsDesc, compileFoldedQuery, exportToCSV, formatSlotTime, matchesFoldedFields, matchTermString } from "$lib/utils";
   import { generateInstructorJsonLd, serializeJsonLd } from "$lib/semantic";
   import type { InstructorHistoryItem, InstructorCourseSummary } from "$lib/types";
   import type { PageData } from "./$types";
@@ -14,13 +15,75 @@
   let error = $derived(data.error);
 
   let searchQuery = $state("");
+  let rawUrlTerm = $derived(page.url.searchParams.get("term"));
 
-  // Aggregate unique courses taught by this instructor (supports new backend field or derives from history)
-  let coursesSummary = $derived.by<InstructorCourseSummary[]>(() => {
-    if (legacyData?.courses_summary && legacyData.courses_summary.length > 0) {
-      return legacyData.courses_summary;
+  let availableTerms = $derived.by(() => {
+    const counts = new Map<string, number>();
+    for (const item of legacyData?.history ?? []) {
+      const cleanTerm = item.term?.trim() ?? "";
+      if (!cleanTerm) continue;
+      counts.set(cleanTerm, (counts.get(cleanTerm) ?? 0) + 1);
     }
+    return Array.from(counts.entries())
+      .sort((a, b) => compareTermIdsDesc(a[0], b[0]))
+      .map(([term, count]) => ({ term, count }));
+  });
+
+  let latestTerm = $derived(availableTerms[0]?.term ?? "");
+  let selectedTerm = $derived(
+    legacyData ? (matchTermString(availableTerms.map((t) => t.term), rawUrlTerm) ?? "") : ""
+  );
+
+  function syncTermUrl(term: string) {
+    const params = new URLSearchParams(page.url.searchParams);
+    if (term) params.set("term", term);
+    else params.delete("term");
+    const query = params.toString();
+    goto(query ? `${page.url.pathname}?${query}` : page.url.pathname, {
+      replaceState: true,
+      noScroll: true,
+      keepFocus: true
+    });
+  }
+
+  $effect(() => {
+    if (!legacyData || rawUrlTerm === null) return;
+    if (rawUrlTerm === "" || rawUrlTerm !== selectedTerm) {
+      syncTermUrl(selectedTerm);
+    }
+  });
+
+  let lastInstructorId = "";
+  $effect(() => {
+    if (lastInstructorId && lastInstructorId !== instructorId) {
+      searchQuery = "";
+    }
+    lastInstructorId = instructorId;
+  });
+
+  function handleTermChange(term: string) {
+    syncTermUrl(term);
+  }
+
+  let careerCoursesCount = $derived.by(() => {
+    if (legacyData?.courses_summary && legacyData.courses_summary.length > 0) {
+      return legacyData.courses_summary.length;
+    }
+    const codes = new Set<string>();
+    for (const item of legacyData?.history ?? []) {
+      const code = (item.course_code ?? "").trim();
+      if (code) codes.add(code);
+    }
+    return codes.size;
+  });
+
+  let termScopedHistory = $derived.by(() => {
     if (!legacyData?.history) return [];
+    if (!selectedTerm) return legacyData.history;
+    return legacyData.history.filter((item) => (item.term?.trim() ?? "") === selectedTerm);
+  });
+
+  function summarizeHistoryRows(rows: InstructorHistoryItem[]): InstructorCourseSummary[] {
     const map = new Map<string, {
       course_code: string;
       title: string;
@@ -29,30 +92,35 @@
       latest_term: string;
       total_offerings: number;
     }>();
-    for (const item of legacyData.history) {
-      const code = item.course_code.trim();
+    for (const item of rows) {
+      const code = (item.course_code ?? "").trim();
       if (!code) continue;
-      if (!map.has(code)) {
-        map.set(code, {
+      const cleanTerm = item.term?.trim() ?? "";
+      const cleanTitle = item.title ?? "";
+      let entry = map.get(code);
+      if (!entry) {
+        entry = {
           course_code: code,
-          title: item.title || "",
+          title: cleanTitle,
           sections: new Set(),
           terms: new Set(),
-          latest_term: item.term || "",
+          latest_term: cleanTerm,
           total_offerings: 0
-        });
+        };
+        map.set(code, entry);
       }
-      const entry = map.get(code)!;
       if (item.section) entry.sections.add(item.section);
-      if (item.term) entry.terms.add(item.term);
-      if (!entry.latest_term || (item.term && item.term > entry.latest_term)) {
-        entry.latest_term = item.term || "";
-        if (item.title) entry.title = item.title;
+      if (cleanTerm) entry.terms.add(cleanTerm);
+      if (cleanTerm && (!entry.latest_term || compareTermIdsDesc(cleanTerm, entry.latest_term) < 0)) {
+        entry.latest_term = cleanTerm;
+        if (cleanTitle) entry.title = cleanTitle;
+      } else if (!entry.title && cleanTitle) {
+        entry.title = cleanTitle;
       }
       entry.total_offerings++;
     }
     return Array.from(map.values())
-      .map(v => ({
+      .map((v) => ({
         course_code: v.course_code,
         title: v.title,
         sections: Array.from(v.sections).sort(),
@@ -60,7 +128,17 @@
         latest_term: v.latest_term,
         total_offerings: v.total_offerings
       }))
-      .sort((a, b) => b.total_offerings - a.total_offerings);
+      .sort((a, b) => b.total_offerings - a.total_offerings || a.course_code.localeCompare(b.course_code, "en"));
+  }
+
+  // Aggregate unique courses taught by this instructor (uses backend summary for all-terms, or derives from term-scoped history)
+  let coursesSummary = $derived.by<InstructorCourseSummary[]>(() => {
+    if (!selectedTerm && legacyData?.courses_summary && legacyData.courses_summary.length > 0) {
+      return [...legacyData.courses_summary].sort(
+        (a, b) => b.total_offerings - a.total_offerings || a.course_code.localeCompare(b.course_code, "en")
+      );
+    }
+    return summarizeHistoryRows(termScopedHistory);
   });
 
   let compiledSearchQuery = $derived(compileFoldedQuery(searchQuery));
@@ -75,9 +153,8 @@
   });
 
   let filteredHistory = $derived.by(() => {
-    if (!legacyData?.history) return [];
-    if (compiledSearchQuery.length === 0) return legacyData.history;
-    return legacyData.history.filter((item: InstructorHistoryItem) => {
+    if (compiledSearchQuery.length === 0) return termScopedHistory;
+    return termScopedHistory.filter((item: InstructorHistoryItem) => {
       const rawCode = item.course_code.replace(/\s+/g, "");
       const sec = item.section || "";
       const fullCode = sec ? `${item.course_code}.${sec}` : item.course_code;
@@ -89,18 +166,44 @@
     });
   });
 
+  let groupedHistory = $derived.by(() => {
+    const groups = new Map<string, InstructorHistoryItem[]>();
+    for (const item of filteredHistory) {
+      const termKey = item.term?.trim() ?? "";
+      let list = groups.get(termKey);
+      if (!list) {
+        list = [];
+        groups.set(termKey, list);
+      }
+      list.push(item);
+    }
+    return Array.from(groups.entries())
+      .sort((a, b) => compareTermIdsDesc(a[0], b[0]))
+      .map(([term, items]) => ({
+        term,
+        items: [...items].sort(
+          (a, b) =>
+            (a.course_code || "").localeCompare(b.course_code || "", "en") ||
+            (a.section || "").localeCompare(b.section || "", "en")
+        )
+      }));
+  });
+
   function handleExport() {
-    if (!legacyData || !legacyData.history || legacyData.history.length === 0) return;
-    
-    const exportData = legacyData.history.map((item: InstructorHistoryItem) => ({
-      instructor: legacyData.instructor_name,
-      term: item.term,
-      course_code: item.course_code,
-      section: item.section || "01",
-      title: item.title
-    }));
-    
-    exportToCSV(exportData, `boun_instructor_${legacyData.instructor_name.replace(/\s+/g, '_')}_history_${new Date().toISOString().split('T')[0]}`);
+    if (!legacyData || filteredHistory.length === 0) return;
+
+    const exportData = groupedHistory.flatMap((group) =>
+      group.items.map((item: InstructorHistoryItem) => ({
+        instructor: legacyData.instructor_name,
+        term: item.term?.trim() ?? "",
+        course_code: item.course_code,
+        section: item.section ?? "",
+        title: item.title ?? ""
+      }))
+    );
+
+    const termSuffix = selectedTerm ? `_${selectedTerm.replace(/[^a-zA-Z0-9-]+/g, "-")}` : "";
+    exportToCSV(exportData, `boun_instructor_${legacyData.instructor_name.replace(/\s+/g, '_')}_history${termSuffix}_${new Date().toISOString().split('T')[0]}`);
   }
 </script>
 
@@ -130,8 +233,10 @@
     
     {#if legacyData}
        <button 
+          type="button"
           onclick={handleExport}
-          class="flex items-center justify-center space-x-2 bg-white border border-[#e5e0d8] text-[#161e2e] px-4 py-2 rounded-lg text-xs font-semibold hover:bg-[#f3efe6] transition-colors shadow-2xs dark:bg-slate-800 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-700 cursor-pointer w-full sm:w-auto"
+          disabled={filteredHistory.length === 0}
+          class="flex items-center justify-center space-x-2 bg-white border border-[#e5e0d8] text-[#161e2e] px-4 py-2 rounded-lg text-xs font-semibold hover:bg-[#f3efe6] transition-colors shadow-2xs dark:bg-slate-800 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-700 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed w-full sm:w-auto"
        >
          <Download size={13} />
          <span>Export History CSV</span>
@@ -177,17 +282,37 @@
               <div class="font-mono text-[9px] text-[#525f7f] dark:text-slate-400 uppercase tracking-wider">Offerings</div>
             </div>
             <div class="text-center">
-              <div class="font-serif text-xl sm:text-2xl font-bold text-[#002d72] dark:text-[#8cc8ea]">{coursesSummary.length}</div>
+              <div class="font-serif text-xl sm:text-2xl font-bold text-[#002d72] dark:text-[#8cc8ea]">{careerCoursesCount}</div>
               <div class="font-mono text-[9px] text-[#525f7f] dark:text-slate-400 uppercase tracking-wider">Courses</div>
             </div>
           </div>
+
+          {#if selectedTerm}
+            <div class="flex items-center justify-between gap-2 px-3 py-2 bg-[#faf8f5] dark:bg-[#0a0e1a] rounded-lg border border-[#e5e0d8] dark:border-[#1e293b] font-mono text-[10px]">
+              <span class="text-[#525f7f] dark:text-slate-400 truncate">
+                Term <strong class="text-[#002d72] dark:text-[#8cc8ea]">{selectedTerm}</strong>: {termScopedHistory.length} {termScopedHistory.length === 1 ? 'offering' : 'offerings'}
+              </span>
+              <button
+                type="button"
+                onclick={() => handleTermChange("")}
+                class="text-[#0080c9] dark:text-[#8cc8ea] hover:underline font-semibold shrink-0 cursor-pointer"
+              >
+                All
+              </button>
+            </div>
+          {/if}
         </div>
 
         <!-- Preferred Slots -->
         <div class="bg-white p-5 sm:p-6 rounded-xl border border-[#e5e0d8] shadow-2xs space-y-4 dark:bg-[#121827] dark:border-[#1e293b]">
-          <h2 class="font-mono text-[10px] font-bold text-[#525f7f] dark:text-slate-400 uppercase tracking-wider flex items-center space-x-2">
-            <Clock size={14} class="text-[#0080c9] dark:text-[#8cc8ea]" />
-            <span>Preferred Lecture Slots</span>
+          <h2 class="font-mono text-[10px] font-bold text-[#525f7f] dark:text-slate-400 uppercase tracking-wider flex items-center justify-between gap-2">
+            <span class="flex items-center space-x-2">
+              <Clock size={14} class="text-[#0080c9] dark:text-[#8cc8ea]" />
+              <span>Preferred Lecture Slots</span>
+            </span>
+            {#if selectedTerm}
+              <span class="text-[9px] font-medium normal-case text-[#525f7f]/80 dark:text-slate-500">All terms</span>
+            {/if}
           </h2>
           <div class="space-y-2 font-mono">
             {#each legacyData.preferred_slots as slot}
@@ -205,22 +330,55 @@
 
       <!-- Main Course Catalog & Timeline Section -->
       <section class="lg:col-span-2 space-y-6">
-        <!-- Interactive Search Bar -->
-        <div class="relative">
-          <Search class="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#525f7f] pointer-events-none" size={15} />
-          <input
-            type="text"
-            bind:value={searchQuery}
-            placeholder="Filter courses by code, title, section (e.g. FA 489.01, Graphic Novel)..."
-            class="w-full pl-10 pr-4 py-2.5 bg-white border border-[#e5e0d8] rounded-xl shadow-2xs text-xs sm:text-sm outline-none focus:ring-2 focus:ring-[#002d72]/20 focus:border-[#002d72] transition-all dark:bg-[#121827] dark:border-[#1e293b] dark:text-white dark:focus:border-[#8cc8ea]"
-          />
-          {#if searchQuery}
-            <button
-              onclick={() => searchQuery = ""}
-              class="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-mono text-[#525f7f] hover:text-[#161e2e] dark:hover:text-white cursor-pointer"
-            >
-              Clear
-            </button>
+        <!-- Interactive Search & Term Filter Bar -->
+        <div class="flex flex-col sm:flex-row gap-2.5">
+          <div class="relative flex-1">
+            <Search class="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#525f7f] pointer-events-none" size={15} />
+            <input
+              type="text"
+              bind:value={searchQuery}
+              placeholder="Filter courses by code, title, section (e.g. FA 489.01, Graphic Novel)..."
+              class="w-full pl-10 pr-14 py-2.5 bg-white border border-[#e5e0d8] rounded-xl shadow-2xs text-xs sm:text-sm outline-none focus:ring-2 focus:ring-[#002d72]/20 focus:border-[#002d72] transition-all dark:bg-[#121827] dark:border-[#1e293b] dark:text-white dark:focus:border-[#8cc8ea]"
+            />
+            {#if searchQuery}
+              <button
+                type="button"
+                onclick={() => searchQuery = ""}
+                class="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-mono text-[#525f7f] hover:text-[#161e2e] dark:hover:text-white cursor-pointer"
+              >
+                Clear
+              </button>
+            {/if}
+          </div>
+
+          {#if availableTerms.length > 0}
+            <div class="flex items-center gap-2 shrink-0">
+              <div class="relative flex-1 sm:flex-initial">
+                <Calendar size={14} class="absolute left-3 top-1/2 -translate-y-1/2 text-[#525f7f] dark:text-slate-400 pointer-events-none" />
+                <select
+                  aria-label="Filter teaching history by term"
+                  value={selectedTerm}
+                  onchange={(e) => handleTermChange((e.currentTarget as HTMLSelectElement).value)}
+                  class="w-full sm:w-auto pl-9 pr-8 py-2.5 bg-white border border-[#e5e0d8] rounded-xl shadow-2xs text-xs sm:text-sm font-mono font-semibold text-[#161e2e] outline-none focus:ring-2 focus:ring-[#002d72]/20 focus:border-[#002d72] transition-all dark:bg-[#121827] dark:border-[#1e293b] dark:text-slate-100 dark:focus:border-[#8cc8ea] cursor-pointer"
+                >
+                  <option value="">All Terms ({availableTerms.length})</option>
+                  {#each availableTerms as { term, count } (term)}
+                    <option value={term}>{term} ({count})</option>
+                  {/each}
+                </select>
+              </div>
+              {#if selectedTerm}
+                <button
+                  type="button"
+                  onclick={() => handleTermChange("")}
+                  aria-label="Clear term filter"
+                  class="inline-flex items-center gap-1 px-3 py-2.5 bg-white border border-[#e5e0d8] rounded-xl shadow-2xs text-xs font-mono font-semibold text-[#525f7f] hover:text-[#002d72] hover:border-[#c5a059] transition-colors dark:bg-[#121827] dark:border-[#1e293b] dark:text-slate-300 dark:hover:text-[#8cc8ea] cursor-pointer"
+                >
+                  <X size={13} />
+                  <span>Clear</span>
+                </button>
+              {/if}
+            </div>
           {/if}
         </div>
 
@@ -238,7 +396,15 @@
 
           {#if filteredCoursesSummary.length === 0}
             <div class="text-center py-6 text-[#525f7f] text-xs">
-              No courses matching "{searchQuery}".
+              {#if searchQuery && selectedTerm}
+                No courses matching "{searchQuery}" in {selectedTerm}.
+              {:else if searchQuery}
+                No courses matching "{searchQuery}".
+              {:else if selectedTerm}
+                No courses found in {selectedTerm}.
+              {:else}
+                No courses recorded.
+              {/if}
             </div>
           {:else}
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -274,43 +440,89 @@
           {/if}
         </div>
 
-        <!-- Teaching History Timeline -->
-        <div class="bg-white p-5 sm:p-6 rounded-xl border border-[#e5e0d8] shadow-2xs dark:bg-[#121827] dark:border-[#1e293b] space-y-4">
-          <div class="flex items-center justify-between">
+        <!-- Teaching History Timeline (Divided by Terms, Latest First) -->
+        <div class="bg-white p-5 sm:p-6 rounded-xl border border-[#e5e0d8] shadow-2xs dark:bg-[#121827] dark:border-[#1e293b] space-y-5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
             <h2 class="font-mono text-[10px] font-bold text-[#525f7f] dark:text-slate-400 uppercase tracking-wider flex items-center space-x-2">
               <History size={14} class="text-[#0080c9] dark:text-[#8cc8ea]" />
-              <span>Teaching History Timeline</span>
+              <span>Teaching History by Term</span>
             </h2>
             <span class="font-mono text-[10px] font-semibold text-[#525f7f] bg-[#faf8f5] dark:bg-[#0a0e1a] px-2 py-0.5 rounded border border-[#e5e0d8] dark:border-[#1e293b]">
-              {filteredHistory.length} {filteredHistory.length === 1 ? 'Offering' : 'Offerings'}
+              {filteredHistory.length} {filteredHistory.length === 1 ? 'Offering' : 'Offerings'} · {groupedHistory.length} {groupedHistory.length === 1 ? 'Term' : 'Terms'}
             </span>
           </div>
-          
-          {#if filteredHistory.length === 0}
-            <div class="text-center py-8 text-[#525f7f] text-xs">
-              No historical offerings found for "{searchQuery}".
+
+          {#if groupedHistory.length === 0}
+            <div class="text-center py-8 space-y-2 text-[#525f7f] text-xs">
+              <p>
+                {#if searchQuery && selectedTerm}
+                  No offerings found matching "{searchQuery}" in {selectedTerm}.
+                {:else if searchQuery}
+                  No historical offerings found for "{searchQuery}".
+                {:else if selectedTerm}
+                  No offerings found in {selectedTerm}.
+                {:else}
+                  No historical offerings recorded.
+                {/if}
+              </p>
+              {#if searchQuery || selectedTerm}
+                <button
+                  type="button"
+                  onclick={() => { searchQuery = ""; handleTermChange(""); }}
+                  class="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#f3efe6] dark:bg-slate-800 text-[#002d72] dark:text-[#8cc8ea] font-mono text-[11px] font-semibold hover:bg-[#e5e0d8] dark:hover:bg-slate-700 transition-colors cursor-pointer"
+                >
+                  Reset filters
+                </button>
+              {/if}
             </div>
           {:else}
-            <div class="space-y-2.5 max-h-[500px] overflow-y-auto pr-1 custom-scrollbar">
-              {#each filteredHistory as item}
-                <article class="flex items-start space-x-3 p-3 rounded-lg border border-[#e5e0d8] hover:border-[#c5a059] hover:bg-[#f3efe6]/50 transition-colors dark:border-[#1e293b] dark:hover:bg-slate-800/50">
-                  <div class="text-[10px] font-mono font-semibold text-[#161e2e] bg-[#f3efe6] px-2.5 py-0.5 rounded border border-[#e5e0d8] whitespace-nowrap dark:bg-slate-800 dark:border-slate-700 dark:text-slate-300">
-                    {item.term}
-                  </div>
-                  <div class="flex-1 min-w-0">
-                    <div class="flex items-center space-x-2 flex-wrap">
-                      <a href="/course/{encodeURIComponent(item.course_code)}" class="font-mono text-xs font-bold text-[#002d72] dark:text-slate-100 hover:text-[#0080c9] dark:hover:text-[#8cc8ea] transition-colors">
-                        {item.course_code}{item.section ? `.${item.section}` : ''}
-                      </a>
-                      {#if item.section}
-                        <span class="px-1.5 py-0.2 bg-[#002d72]/10 text-[#002d72] dark:bg-[#8cc8ea]/15 dark:text-[#8cc8ea] font-mono text-[9px] font-bold rounded uppercase">
-                          Sec {item.section}
+            <div class="space-y-6">
+              {#each groupedHistory as group (group.term)}
+                <section aria-label="Term {group.term || 'Unknown Term'}" class="space-y-2.5">
+                  <div class="flex items-center justify-between gap-2 pb-1.5 border-b border-[#e5e0d8] dark:border-[#1e293b]">
+                    <div class="flex items-center space-x-2.5">
+                      <span class="w-1.5 h-4 bg-[#002d72] dark:bg-[#8cc8ea] rounded-full"></span>
+                      <h3 class="font-mono text-sm font-bold text-[#002d72] dark:text-slate-100 uppercase tracking-wider">
+                        {group.term || "Unknown Term"}
+                      </h3>
+                      {#if latestTerm && group.term === latestTerm}
+                        <span class="px-1.5 py-0.5 bg-[#c5a059]/15 text-[#9a7632] dark:bg-[#c5a059]/20 dark:text-[#e5a823] border border-[#c5a059]/30 font-mono text-[9px] font-bold uppercase tracking-wider rounded">
+                          Latest
                         </span>
                       {/if}
                     </div>
-                    <div class="font-serif text-xs text-[#525f7f] dark:text-slate-400 mt-0.5 truncate">{item.title}</div>
+                    <span class="font-mono text-[10px] font-semibold text-[#525f7f] dark:text-slate-400">
+                      {group.items.length} {group.items.length === 1 ? 'offering' : 'offerings'}
+                    </span>
                   </div>
-                </article>
+
+                  <div class="space-y-2">
+                    {#each group.items as item, idx (`${group.term}-${item.course_code}-${item.section ?? ""}-${idx}`)}
+                      <article class="flex items-center justify-between gap-3 p-3 rounded-lg bg-[#faf8f5]/70 dark:bg-[#0a0e1a]/70 border border-[#e5e0d8] hover:border-[#c5a059] hover:bg-[#f3efe6]/50 transition-colors dark:border-[#1e293b] dark:hover:border-[#8cc8ea]/40 dark:hover:bg-slate-800/50">
+                        <div class="flex-1 min-w-0">
+                          <div class="flex items-center space-x-2 flex-wrap">
+                            <a href="/course/{encodeURIComponent(item.course_code)}" class="font-mono text-xs font-bold text-[#002d72] dark:text-slate-100 hover:text-[#0080c9] dark:hover:text-[#8cc8ea] transition-colors">
+                              {item.course_code}{item.section ? `.${item.section}` : ''}
+                            </a>
+                            {#if item.section}
+                              <span class="px-1.5 py-0.2 bg-[#002d72]/10 text-[#002d72] dark:bg-[#8cc8ea]/15 dark:text-[#8cc8ea] font-mono text-[9px] font-bold rounded uppercase">
+                                Sec {item.section}
+                              </span>
+                            {/if}
+                          </div>
+                          <div class="font-serif text-xs text-[#525f7f] dark:text-slate-400 mt-0.5 truncate">{item.title}</div>
+                        </div>
+                        <a
+                          href="/course/{encodeURIComponent(item.course_code)}"
+                          aria-label="View {item.course_code} history"
+                          class="text-[#525f7f] hover:text-[#002d72] dark:text-slate-400 dark:hover:text-[#8cc8ea] transition-colors shrink-0"
+                        >
+                          <ArrowRight size={14} />
+                        </a>
+                      </article>
+                    {/each}
+                  </div>
+                </section>
               {/each}
             </div>
           {/if}
@@ -319,18 +531,3 @@
     </div>
   {/if}
 </div>
-
-<style>
-  .custom-scrollbar::-webkit-scrollbar {
-    width: 4px;
-  }
-  .custom-scrollbar::-webkit-scrollbar-track {
-    background: transparent;
-  }
-  .custom-scrollbar::-webkit-scrollbar-thumb {
-    background: #e2e8f0;
-  }
-  :global(.dark) .custom-scrollbar::-webkit-scrollbar-thumb {
-    background: #334155;
-  }
-</style>

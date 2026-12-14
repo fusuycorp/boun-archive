@@ -3,6 +3,7 @@ import type { PageLoad } from './$types';
 import { API_BASE } from '$lib/config';
 import type { InstructorLegacy } from '$lib/types';
 
+// mimodept: career-wide preferred_slots <- /v1/analytics/instructor/{id}/legacy aggregates slots across all terms -> add ?term= support on backend if term-scoped slot histograms are needed
 export const load: PageLoad = async ({ params, fetch }) => {
   const id = params.id;
   if (!/^\d+$/.test(id)) {

@@ -28,3 +28,5 @@
 
 - static OFFICIAL_TERM_BOUNDS table <- exact dates end at 2026-2027-3 -> update annually from academiccalendar.bogazici.edu.tr or scrape into terms table before Fall 2027
 - in-memory instructor fold scan <- <=20k instructors (~2.6k today) -> add indexed search_name column if instructors > 20k
+- client-side courses-only term filter <- /v1/departments/{dept}/instructors omits terms[] -> add terms[] or ?term= on backend if instructors tab needs term filtering
+- career-wide preferred_slots <- /v1/analytics/instructor/{id}/legacy aggregates slots across all terms -> add ?term= support on backend if term-scoped slot histograms are needed

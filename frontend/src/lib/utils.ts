@@ -58,16 +58,39 @@ export function formatSlotTime(hour: number | string | undefined | null): string
   return `${startHour}:00 - ${endHour}:00`;
 }
 
+const TERM_COLLATOR = new Intl.Collator("en", { numeric: true, sensitivity: "base" });
+
+/**
+ * Compares two term IDs in descending chronological order (newest first).
+ * Normalizes `/` and `-` separators, compares numerically, and pins empty/missing terms last.
+ */
+export function compareTermIdsDesc(a?: string | null, b?: string | null): number {
+  const cleanA = a?.trim() ?? "";
+  const cleanB = b?.trim() ?? "";
+  if (!cleanA && !cleanB) return 0;
+  if (!cleanA) return 1;
+  if (!cleanB) return -1;
+  const normA = cleanA.replace(/\//g, "-");
+  const normB = cleanB.replace(/\//g, "-");
+  return TERM_COLLATOR.compare(normB, normA) || TERM_COLLATOR.compare(cleanB, cleanA);
+}
+
+/**
+ * Matches a requested term string (allowing slash or hyphen separators) against term IDs.
+ */
+export function matchTermString(availableTerms: readonly string[], rawTerm?: string | null): string | null {
+  const requested = rawTerm?.trim();
+  if (!requested) return null;
+  if (availableTerms.includes(requested)) return requested;
+  const normalized = requested.replace(/\//g, "-");
+  return availableTerms.find((id) => id.replace(/\//g, "-") === normalized) ?? null;
+}
+
 /**
  * Matches a requested term string (allowing slash or hyphen separators) against available terms.
  */
 export function matchRequestedTerm(availableTerms: Term[], rawTerm?: string | null): string | null {
-  const requested = rawTerm?.trim();
-  if (!requested) return null;
-  const exact = availableTerms.find((t) => t.id === requested);
-  if (exact) return exact.id;
-  const normalized = requested.replace(/\//g, "-");
-  return availableTerms.find((t) => t.id.replace(/\//g, "-") === normalized)?.id ?? null;
+  return matchTermString(availableTerms.map((t) => t.id), rawTerm);
 }
 
 /**

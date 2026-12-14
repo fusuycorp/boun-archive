@@ -2,6 +2,7 @@ import type { PageLoad } from './$types';
 import { API_BASE } from '$lib/config';
 import type { Department, Term } from '$lib/types';
 
+// mimodept: client-side courses-only term filter <- /v1/departments/{dept}/instructors omits terms[] -> add terms[] or ?term= on backend if instructors tab needs term filtering
 export const load: PageLoad = async ({ fetch }) => {
   const [deptsRes, termsRes] = await Promise.allSettled([
     fetch(`${API_BASE}/v1/departments`),

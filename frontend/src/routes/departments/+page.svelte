@@ -1,10 +1,10 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { goto } from "$app/navigation";
+  import { afterNavigate, goto } from "$app/navigation";
   import { page } from "$app/state";
-  import { BookOpen, Search, ChevronRight, User, Download, AlertTriangle, RotateCcw } from "lucide-svelte";
+  import { BookOpen, Search, ChevronRight, User, Download, AlertTriangle, RotateCcw, Calendar, X } from "lucide-svelte";
   import { API_BASE } from "$lib/config";
-  import { compareSortValues, compileFoldedQuery, exportToCSV, matchesFoldedFields } from "$lib/utils";
+  import { compareSortValues, compareTermIdsDesc, compileFoldedQuery, exportToCSV, matchesFoldedFields, matchTermString } from "$lib/utils";
   import { generateDepartmentsJsonLd, serializeJsonLd } from "$lib/semantic";
   import DeptCourseTable from "$lib/components/departments/DeptCourseTable.svelte";
   import DeptInstructorTable from "$lib/components/departments/DeptInstructorTable.svelte";
@@ -21,6 +21,9 @@
   let fetchError = $state<string | null>(null);
   let deptSearch = $state("");
   let viewMode = $state<"courses" | "instructors">("courses");
+  let selectedTerm = $state<string>("");
+  let pendingTermCandidate: string | null = null;
+  let isSelfSyncingUrl = false;
   let tabCourses = $state<HTMLButtonElement | null>(null);
   let tabInstructors = $state<HTMLButtonElement | null>(null);
   let activeFetchController: AbortController | null = null;
@@ -33,16 +36,37 @@
   let instructorSortColumn = $state<keyof DepartmentInstructor>("last_term");
   let instructorSortDirection = $state<"asc" | "desc">("desc");
 
-  function syncDeptUrl(dept: string | null, mode: "courses" | "instructors") {
+  function syncDeptUrl(dept: string | null, mode: "courses" | "instructors", term: string = selectedTerm) {
     const params = new URLSearchParams(page.url.searchParams);
     if (dept) params.set("dept", dept);
     else params.delete("dept");
     params.set("view", mode);
+    if (mode === "courses" && term) params.set("term", term);
+    else params.delete("term");
+    isSelfSyncingUrl = true;
     goto(`${page.url.pathname}?${params.toString()}`, {
       replaceState: true,
       noScroll: true,
       keepFocus: true
+    }).finally(() => {
+      isSelfSyncingUrl = false;
     });
+  }
+
+  function reconcileSelectedTerm(courses: DepartmentUniqueCourse[], candidate: string | null, forceSync = false) {
+    if (viewMode !== "courses") {
+      selectedTerm = "";
+      if (forceSync || Boolean(candidate)) {
+        syncDeptUrl(selectedDept, viewMode, "");
+      }
+      return;
+    }
+    const termIds = Array.from(new Set(courses.flatMap((c) => c.terms).filter(Boolean))).sort(compareTermIdsDesc);
+    const matched = matchTermString(termIds, candidate) ?? "";
+    selectedTerm = matched;
+    if (forceSync || (candidate ?? "") !== matched) {
+      syncDeptUrl(selectedDept, viewMode, matched);
+    }
   }
 
   const DEPT_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -63,15 +87,34 @@
     return envelope.data;
   }
 
-  function isValidCourseCacheItem(item: unknown): item is DepartmentUniqueCourse {
-    if (typeof item !== "object" || item === null) return false;
+  function normalizeDepartmentCourse(item: unknown): DepartmentUniqueCourse | null {
+    if (typeof item !== "object" || item === null) return null;
     const c = item as Record<string, unknown>;
-    return (
-      typeof c.course_code === "string" &&
-      c.course_code.length > 0 &&
-      Array.isArray(c.terms) &&
-      c.terms.every((t) => typeof t === "string")
-    );
+    if (typeof c.course_code !== "string" || typeof c.title !== "string" || !Array.isArray(c.terms)) {
+      return null;
+    }
+    const code = c.course_code.trim();
+    if (!code || !c.terms.every((t) => typeof t === "string")) return null;
+    const terms = Array.from(new Set(c.terms.map((t) => t.trim()).filter(Boolean))).sort(compareTermIdsDesc);
+    return {
+      course_code: code,
+      title: c.title,
+      terms,
+      latest_term: terms[0] ?? ""
+    };
+  }
+
+  function dedupeCourses(rawItems: unknown[]): DepartmentUniqueCourse[] | null {
+    const seenCodes = new Set<string>();
+    const normalized: DepartmentUniqueCourse[] = [];
+    for (const raw of rawItems) {
+      const course = normalizeDepartmentCourse(raw);
+      if (!course) return null;
+      if (seenCodes.has(course.course_code)) continue;
+      seenCodes.add(course.course_code);
+      normalized.push(course);
+    }
+    return normalized;
   }
 
   function isValidInstructorCacheItem(item: unknown): item is DepartmentInstructor {
@@ -85,62 +128,100 @@
     );
   }
 
+  function safeRemoveCache(key: string) {
+    try {
+      sessionStorage.removeItem(key);
+    } catch {}
+  }
+
+  function readCachedCourses(deptCode: string): boolean {
+    const key = `dept_courses_${deptCode}`;
+    try {
+      const saved = sessionStorage.getItem(key);
+      if (!saved) return false;
+      const items = parseCachedEnvelope(saved);
+      const validUnique = items ? dedupeCourses(items) : null;
+      if (!validUnique || validUnique.length === 0) {
+        safeRemoveCache(key);
+        return false;
+      }
+      uniqueCourses = validUnique;
+      return true;
+    } catch {
+      safeRemoveCache(key);
+      return false;
+    }
+  }
+
+  function readCachedInstructors(deptCode: string): boolean {
+    const key = `dept_instructors_${deptCode}`;
+    try {
+      const saved = sessionStorage.getItem(key);
+      if (!saved) return false;
+      const items = parseCachedEnvelope(saved);
+      if (!items || !items.every(isValidInstructorCacheItem)) {
+        safeRemoveCache(key);
+        return false;
+      }
+      const seenIds = new Set<number>();
+      const validUnique = items.filter((i) => !seenIds.has(i.id) && (seenIds.add(i.id), true));
+      if (validUnique.length === 0) {
+        safeRemoveCache(key);
+        return false;
+      }
+      deptInstructors = validUnique;
+      return true;
+    } catch {
+      safeRemoveCache(key);
+      return false;
+    }
+  }
+
   function loadCachedDeptData(deptCode: string): { hasCourses: boolean; hasInstructors: boolean } {
-    let hasCourses = false;
-    let hasInstructors = false;
-    try {
-      const savedCourses = sessionStorage.getItem(`dept_courses_${deptCode}`);
-      if (savedCourses) {
-        const items = parseCachedEnvelope(savedCourses);
-        if (items && items.every(isValidCourseCacheItem)) {
-          const seenCodes = new Set<string>();
-          const validUnique = items.filter((c) => {
-            if (seenCodes.has(c.course_code)) return false;
-            seenCodes.add(c.course_code);
-            return true;
-          });
-          if (validUnique.length > 0) {
-            uniqueCourses = validUnique;
-            hasCourses = true;
-          } else {
-            sessionStorage.removeItem(`dept_courses_${deptCode}`);
-          }
-        } else {
-          sessionStorage.removeItem(`dept_courses_${deptCode}`);
-        }
-      }
-    } catch {
+    return {
+      hasCourses: readCachedCourses(deptCode),
+      hasInstructors: readCachedInstructors(deptCode)
+    };
+  }
+
+  async function fetchCoursesTask(deptCode: string, controller: AbortController) {
+    const res = await fetch(`${API_BASE}/v1/departments/${encodeURIComponent(deptCode)}/unique-courses`, {
+      signal: controller.signal
+    });
+    if (!res.ok) throw new Error(`Courses request failed (HTTP ${res.status})`);
+    const payload: unknown = await res.json();
+    if (controller.signal.aborted || activeFetchController !== controller) return;
+    const normalized = Array.isArray(payload) ? (dedupeCourses(payload) ?? []) : [];
+    uniqueCourses = normalized;
+    const candidate = pendingTermCandidate ?? (selectedTerm || null);
+    pendingTermCandidate = null;
+    reconcileSelectedTerm(uniqueCourses, candidate);
+    if (uniqueCourses.length > 0) {
       try {
-        sessionStorage.removeItem(`dept_courses_${deptCode}`);
+        sessionStorage.setItem(
+          `dept_courses_${deptCode}`,
+          JSON.stringify({ ts: Date.now(), data: uniqueCourses })
+        );
       } catch {}
     }
-    try {
-      const savedInstructors = sessionStorage.getItem(`dept_instructors_${deptCode}`);
-      if (savedInstructors) {
-        const items = parseCachedEnvelope(savedInstructors);
-        if (items && items.every(isValidInstructorCacheItem)) {
-          const seenIds = new Set<number>();
-          const validUnique = items.filter((i) => {
-            if (seenIds.has(i.id)) return false;
-            seenIds.add(i.id);
-            return true;
-          });
-          if (validUnique.length > 0) {
-            deptInstructors = validUnique;
-            hasInstructors = true;
-          } else {
-            sessionStorage.removeItem(`dept_instructors_${deptCode}`);
-          }
-        } else {
-          sessionStorage.removeItem(`dept_instructors_${deptCode}`);
-        }
-      }
-    } catch {
+  }
+
+  async function fetchInstructorsTask(deptCode: string, controller: AbortController) {
+    const res = await fetch(`${API_BASE}/v1/departments/${encodeURIComponent(deptCode)}/instructors`, {
+      signal: controller.signal
+    });
+    if (!res.ok) throw new Error(`Instructors request failed (HTTP ${res.status})`);
+    const payload: DepartmentInstructor[] = await res.json();
+    if (controller.signal.aborted || activeFetchController !== controller) return;
+    deptInstructors = payload;
+    if (deptInstructors.length > 0) {
       try {
-        sessionStorage.removeItem(`dept_instructors_${deptCode}`);
+        sessionStorage.setItem(
+          `dept_instructors_${deptCode}`,
+          JSON.stringify({ ts: Date.now(), data: deptInstructors })
+        );
       } catch {}
     }
-    return { hasCourses, hasInstructors };
   }
 
   async function fetchDepartmentPayload(deptCode: string, needCourses = true, needInstructors = true) {
@@ -152,54 +233,15 @@
     loading = true;
 
     try {
-      const encoded = encodeURIComponent(deptCode);
       const tasks: Promise<void>[] = [];
-
-      if (needCourses) {
-        tasks.push((async () => {
-          const res = await fetch(`${API_BASE}/v1/departments/${encoded}/unique-courses`, {
-            signal: controller.signal
-          });
-          if (!res.ok) throw new Error(`Courses request failed (HTTP ${res.status})`);
-          const payload: DepartmentUniqueCourse[] = await res.json();
-          if (controller.signal.aborted) return;
-          uniqueCourses = payload.map((c) => ({ ...c, latest_term: c.terms[0] || "" }));
-          if (uniqueCourses.length > 0) {
-            try {
-              sessionStorage.setItem(
-                `dept_courses_${deptCode}`,
-                JSON.stringify({ ts: Date.now(), data: uniqueCourses })
-              );
-            } catch {}
-          }
-        })());
-      }
-
-      if (needInstructors) {
-        tasks.push((async () => {
-          const res = await fetch(`${API_BASE}/v1/departments/${encoded}/instructors`, {
-            signal: controller.signal
-          });
-          if (!res.ok) throw new Error(`Instructors request failed (HTTP ${res.status})`);
-          const payload: DepartmentInstructor[] = await res.json();
-          if (controller.signal.aborted) return;
-          deptInstructors = payload;
-          if (deptInstructors.length > 0) {
-            try {
-              sessionStorage.setItem(
-                `dept_instructors_${deptCode}`,
-                JSON.stringify({ ts: Date.now(), data: deptInstructors })
-              );
-            } catch {}
-          }
-        })());
-      }
-
+      if (needCourses) tasks.push(fetchCoursesTask(deptCode, controller));
+      if (needInstructors) tasks.push(fetchInstructorsTask(deptCode, controller));
       await Promise.all(tasks);
-    } catch (e) {
-      if (e instanceof Error && e.name === "AbortError" && activeFetchController !== controller) {
-        return;
+      if (activeFetchController === controller) {
+        fetchError = null;
       }
+    } catch (e) {
+      if (activeFetchController !== controller) return;
       fetchError = e instanceof Error ? e.message : "Failed to load department archive.";
     } finally {
       clearTimeout(timeoutId);
@@ -209,30 +251,40 @@
     }
   }
 
+  function resolveViewMode(urlView: string | null, urlTerm: string | null, savedView: string | null): "courses" | "instructors" {
+    if (urlView === "courses" || urlView === "instructors") return urlView;
+    if (urlTerm) return "courses";
+    if (savedView === "courses" || savedView === "instructors") return savedView;
+    return "courses";
+  }
+
   function restoreSessionState() {
     try {
       const urlDept = page.url.searchParams.get("dept")?.trim().toUpperCase() || null;
       const urlView = page.url.searchParams.get("view");
+      const urlTerm = page.url.searchParams.get("term")?.trim() || null;
       const savedDept = sessionStorage.getItem("dept_selected");
       const savedView = sessionStorage.getItem("dept_view_mode");
 
-      if (urlView === "courses" || urlView === "instructors") {
-        viewMode = urlView;
-      } else if (savedView === "courses" || savedView === "instructors") {
-        viewMode = savedView;
-      }
+      viewMode = resolveViewMode(urlView, urlTerm, savedView);
 
       const initialDept = urlDept || savedDept;
-      if (initialDept) {
-        selectedDept = initialDept;
-        sessionStorage.setItem("dept_selected", initialDept);
-        const { hasCourses, hasInstructors } = loadCachedDeptData(initialDept);
-        if (!hasCourses || !hasInstructors) {
-          fetchDepartmentPayload(initialDept, !hasCourses, !hasInstructors);
+      if (!initialDept) return;
+
+      selectedDept = initialDept;
+      sessionStorage.setItem("dept_selected", initialDept);
+      const { hasCourses, hasInstructors } = loadCachedDeptData(initialDept);
+      const needsUrlSync = !urlDept || !urlView;
+      if (hasCourses) {
+        reconcileSelectedTerm(uniqueCourses, urlTerm, needsUrlSync);
+      } else {
+        pendingTermCandidate = viewMode === "courses" ? urlTerm : null;
+        if (needsUrlSync) {
+          syncDeptUrl(initialDept, viewMode, pendingTermCandidate ?? "");
         }
-        if (!urlDept || !urlView) {
-          syncDeptUrl(initialDept, viewMode);
-        }
+      }
+      if (!hasCourses || !hasInstructors) {
+        fetchDepartmentPayload(initialDept, !hasCourses, !hasInstructors);
       }
     } catch (e) {
       console.error("Failed to restore session state", e);
@@ -241,14 +293,21 @@
 
   async function handleDeptSelect(deptCode: string) {
     if (!deptCode) return;
+    const carryTerm = viewMode === "courses" ? (selectedTerm || pendingTermCandidate || null) : null;
+    pendingTermCandidate = carryTerm;
     selectedDept = deptCode;
     uniqueCourses = [];
     deptInstructors = [];
     try {
       sessionStorage.setItem("dept_selected", deptCode);
     } catch {}
-    syncDeptUrl(deptCode, viewMode);
+    syncDeptUrl(deptCode, viewMode, carryTerm ?? "");
     await fetchDepartmentPayload(deptCode, true, true);
+  }
+
+  function handleTermChange(term: string) {
+    selectedTerm = term;
+    syncDeptUrl(selectedDept, viewMode, term);
   }
 
   function handleCourseSort(column: keyof DepartmentUniqueCourse | "latest_term") {
@@ -295,14 +354,15 @@
 
   function handleExport() {
     if (viewMode === 'courses') {
-      if (uniqueCourses.length === 0) return;
+      if (sortedCourses.length === 0) return;
       const exportData = sortedCourses.map(c => ({
         course_code: c.course_code,
         title: c.title,
         latest_term: c.latest_term,
         all_terms: c.terms.join('; ')
       }));
-      exportToCSV(exportData, `boun_dept_${selectedDept}_courses_${new Date().toISOString().split('T')[0]}`);
+      const termSuffix = selectedTerm ? `_${selectedTerm.replace(/[^a-zA-Z0-9-]+/g, "-")}` : "";
+      exportToCSV(exportData, `boun_dept_${selectedDept}_courses${termSuffix}_${new Date().toISOString().split('T')[0]}`);
     } else {
       if (deptInstructors.length === 0) return;
       const exportData = sortedInstructors.map(i => ({
@@ -322,14 +382,71 @@
     };
   });
 
+  afterNavigate(({ type }) => {
+    if (type === "enter" || isSelfSyncingUrl) return;
+    const urlDept = page.url.searchParams.get("dept")?.trim().toUpperCase() || null;
+    const urlView = page.url.searchParams.get("view");
+    const urlTerm = page.url.searchParams.get("term")?.trim() || null;
+
+    viewMode = resolveViewMode(urlView, urlTerm, null);
+
+    if (!urlDept) {
+      activeFetchController?.abort();
+      selectedDept = null;
+      selectedTerm = "";
+      pendingTermCandidate = null;
+      uniqueCourses = [];
+      deptInstructors = [];
+      fetchError = null;
+      return;
+    }
+
+    if (urlDept !== selectedDept) {
+      selectedDept = urlDept;
+      uniqueCourses = [];
+      deptInstructors = [];
+      const { hasCourses, hasInstructors } = loadCachedDeptData(urlDept);
+      if (hasCourses) {
+        reconcileSelectedTerm(uniqueCourses, urlTerm);
+      } else {
+        pendingTermCandidate = viewMode === "courses" ? urlTerm : null;
+      }
+      if (!hasCourses || !hasInstructors) {
+        fetchDepartmentPayload(urlDept, !hasCourses, !hasInstructors);
+      }
+      return;
+    }
+
+    reconcileSelectedTerm(uniqueCourses, urlTerm);
+  });
+
   const compiledDeptQuery = $derived(compileFoldedQuery(deptSearch));
 
   const filteredDepts = $derived(
     departments.filter((d) => matchesFoldedFields([d.kisaadi, d.bolum], compiledDeptQuery))
   );
 
+  const availableDeptTerms = $derived.by(() => {
+    const counts = new Map<string, number>();
+    for (const course of uniqueCourses) {
+      for (const term of new Set(course.terms)) {
+        if (!term) continue;
+        counts.set(term, (counts.get(term) ?? 0) + 1);
+      }
+    }
+    return Array.from(counts.entries())
+      .sort((a, b) => compareTermIdsDesc(a[0], b[0]))
+      .map(([term, count]) => ({ term, count }));
+  });
+
+  const filteredCourses = $derived(
+    selectedTerm
+      ? uniqueCourses.filter((c) => c.terms.includes(selectedTerm))
+      : uniqueCourses
+  );
+
   const sortedCourses = $derived(
-    [...uniqueCourses].sort(
+    [...filteredCourses].sort(
       (a, b) =>
         compareSortValues(a[courseSortColumn], b[courseSortColumn], courseSortDirection, "en") ||
         compareSortValues(a.course_code, b.course_code, "asc", "en")
@@ -426,7 +543,9 @@
     <section aria-label="Department archive details" class="lg:col-span-3 space-y-6">
       <div class="sr-only" role="status" aria-live="polite">
         {#if !loading && selectedDept && !fetchError}
-          {selectedDept}: showing {viewMode === 'courses' ? `${uniqueCourses.length} courses` : `${deptInstructors.length} instructors`}
+          {selectedDept}: showing {viewMode === 'courses'
+            ? (selectedTerm ? `${sortedCourses.length} of ${uniqueCourses.length} courses in ${selectedTerm}` : `${uniqueCourses.length} courses`)
+            : `${deptInstructors.length} instructors`}
         {/if}
       </div>
 
@@ -463,12 +582,45 @@
               <div>
                 <h2 class="font-serif text-lg sm:text-xl font-bold text-[#002d72] dark:text-slate-100">{selectedDept} {viewMode === 'courses' ? 'Courses' : 'Instructors'}</h2>
                 <p class="font-mono text-xs text-[#525f7f] dark:text-slate-400">
-                   {viewMode === 'courses' ? uniqueCourses.length : deptInstructors.length} historical records
+                  {#if viewMode === 'courses' && selectedTerm}
+                    {sortedCourses.length} of {uniqueCourses.length} courses · {selectedTerm}
+                  {:else}
+                    {viewMode === 'courses' ? uniqueCourses.length : deptInstructors.length} historical records
+                  {/if}
                 </p>
               </div>
             </div>
 
             <div class="flex flex-wrap items-center gap-2 sm:gap-3">
+              {#if viewMode === 'courses' && availableDeptTerms.length > 0}
+                <div class="flex items-center gap-1.5">
+                  <div class="relative flex items-center">
+                    <Calendar size={12} class="absolute left-2.5 text-[#525f7f] dark:text-slate-400 pointer-events-none" />
+                    <select
+                      aria-label="Filter courses by term"
+                      value={selectedTerm}
+                      onchange={(e) => handleTermChange((e.currentTarget as HTMLSelectElement).value)}
+                      class="pl-7 pr-7 py-1.5 bg-white border border-[#e5e0d8] rounded-lg text-xs font-mono font-semibold text-[#161e2e] shadow-2xs outline-none focus:ring-2 focus:ring-[#002d72]/20 focus:border-[#002d72] transition-colors dark:bg-slate-800 dark:border-slate-700 dark:text-slate-200 dark:focus:border-[#8cc8ea] cursor-pointer"
+                    >
+                      <option value="">All Terms ({availableDeptTerms.length})</option>
+                      {#each availableDeptTerms as { term, count } (term)}
+                        <option value={term}>{term} ({count})</option>
+                      {/each}
+                    </select>
+                  </div>
+                  {#if selectedTerm}
+                    <button
+                      type="button"
+                      onclick={() => handleTermChange("")}
+                      aria-label="Clear term filter"
+                      class="inline-flex items-center gap-1 px-2 py-1.5 bg-white border border-[#e5e0d8] rounded-lg text-[11px] font-mono font-semibold text-[#525f7f] hover:text-[#002d72] hover:border-[#c5a059] transition-colors dark:bg-slate-800 dark:border-slate-700 dark:text-slate-300 dark:hover:text-[#8cc8ea] cursor-pointer"
+                    >
+                      <X size={12} />
+                      <span>Clear</span>
+                    </button>
+                  {/if}
+                </div>
+              {/if}
               <!-- Tab Switcher -->
               <div role="tablist" aria-label="Department archive view" class="flex bg-[#e5e0d8] dark:bg-slate-800 p-1 rounded-lg">
                  <button 
@@ -515,6 +667,7 @@
                 sortColumn={courseSortColumn}
                 sortDirection={courseSortDirection}
                 onSort={handleCourseSort}
+                activeTerm={selectedTerm}
               />
             </div>
           {:else}
